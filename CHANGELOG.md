@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.13.1] - 2026-11-28
+
+The audit log — the tamper-evidence trail — is owner-only, and an existing
+looser one is tightened in place.
+
+### Fixed
+- **`AuditLog` (workers/audit.py)** — the audit directory and every daily
+  `audit-YYYY-MM-DD.jsonl` are now `0o700`/`0o600`. `__init__` called
+  `mkdir(parents=True, exist_ok=True)` with no `mode=` and `append` used
+  `path.open("a")` with no mode, so both took whatever the process umask
+  gave. MEASURED on the host this was found on: a `0o775` directory holding
+  `0o664` files, from a umask of `0o2`.
+
+  **Group-writable is the half that matters.** This file is what an auditor
+  relies on to reconstruct what was dispatched and approved, and at `0o664`
+  any member of the daemon user's group can rewrite it. World-readability
+  was NOT reachable there — `$HOME` was `0o750`, so other had no `x` to
+  traverse with — and no exposure beyond the group is claimed.
+
+  The contrast is what made it a defect rather than an omission:
+  `capture/store.py` already does `mkdir(mode=0o700)` + `chmod(0o700)` +
+  `chmod(0o600)` for the capture store, which holds the same class of data.
+  The evidentiary record specified nothing. The fix mirrors it.
+
+  **An existing loose log is repaired, not just new ones.** `exist_ok=True`
+  accepts a directory at whatever mode it already has, so a `mode=` alone
+  would have closed this in the code and left it open on every host that
+  had already run. The directory is chmod-ed on every `AuditLog`
+  construction and each day's file is `fchmod`-ed on the descriptor, which
+  also repairs a file left behind by an earlier version. `append` uses
+  `os.open` with the mode applied at creation, so a new day's file is never
+  briefly group-writable.
+
+  Note for anyone tempted to simplify: the `chmod` is NOT there for the
+  umask. A umask only ever clears bits — measured, `mkdir(mode=0o700)`
+  yields `0o700` under umask `000`, `022` and `077` alike. It is there for
+  `exist_ok=True`.
+
+  Reported as S5 by the PARE security audit.
+
 ## [1.13.0] - 2026-11-05
 
 `/model` now speaks the manager's phase-5 contract, the inference client no
