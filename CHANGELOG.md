@@ -33,6 +33,16 @@ looser one is tightened in place.
   `os.open` with the mode applied at creation, so a new day's file is never
   briefly group-writable.
 
+  **Historical day-files are repaired too.** `append` fchmods only the file
+  it is writing, which is only ever today's, so the first version of this
+  fix left every earlier day at `0o664` — and the historical trail is
+  precisely what an auditor reconstructs from. `AuditLog.__init__` now
+  tightens every existing `audit-*.jsonl` it finds. Verified against a copy
+  of the real 19-file directory this was found on: `0o775`/`0o664` became
+  `0o700`/`0o600`, all 19 files byte-identical afterwards. A file that
+  cannot be chmod-ed logs a warning and does not prevent construction —
+  refusing to start would turn a permissions finding into an outage.
+
   Note for anyone tempted to simplify: the `chmod` is NOT there for the
   umask. A umask only ever clears bits — measured, `mkdir(mode=0o700)`
   yields `0o700` under umask `000`, `022` and `077` alike. It is there for

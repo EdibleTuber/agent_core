@@ -184,3 +184,76 @@ def test_an_existing_loose_audit_log_is_tightened(tmp_path):
     assert '{"old":"entry"}' in stale.read_text(), (
         "tightening the mode truncated the existing audit trail"
     )
+
+
+def test_construction_tightens_every_historical_audit_file(tmp_path):
+    """THE GAP THE FIRST VERSION OF THIS FIX LEFT, found by running the
+    repair against a copy of the audited host's real audit directory and
+    looking at the result rather than trusting it.
+
+    `append` fchmods the file it is writing, which is only ever TODAY's.
+    Every earlier day's file therefore kept its 0o664 permanently -- and
+    the historical files are precisely what an auditor reconstructs from,
+    so the group-write exposure the finding is about survived the fix for
+    all of the trail except the current day.
+
+    Repairing them at construction is the right place: an AuditLog is built
+    once per project per process start, so the cost is one chmod per
+    existing day-file at startup, not per append.
+    """
+    d = tmp_path / "audit"
+    d.mkdir()
+    d.chmod(0o775)
+    stale = [d / "audit-2026-09-05.jsonl", d / "audit-2026-09-06.jsonl"]
+    for f in stale:
+        f.write_text('{"historical":"entry"}\n')
+        f.chmod(0o664)
+
+    AuditLog(directory=d)      # construction alone, no append
+
+    for f in stale:
+        assert _mode(f) & 0o077 == 0, (
+            f"historical audit file {f.name} left at {oct(_mode(f))}; the "
+            f"trail an auditor reads is still group-writable"
+        )
+        assert '{"historical":"entry"}' in f.read_text(), (
+            f"{f.name} was truncated by the repair"
+        )
+
+
+def test_tightening_history_survives_an_unreadable_neighbour(tmp_path):
+    """The repair must not make AuditLog unconstructible. A file it cannot
+    chmod (owned by someone else, say) is a reason to carry on with a
+    complaint, not to take the audit log down -- refusing to start would
+    turn a permissions finding into an outage, and losing the ability to
+    audit is worse than a stale mode on one file.
+
+    Simulated by a path that disappears between the listing and the chmod,
+    which is the same code path as a chmod that is refused."""
+    d = tmp_path / "audit"
+    d.mkdir()
+    good = d / "audit-2026-09-05.jsonl"
+    good.write_text("{}\n")
+    good.chmod(0o664)
+
+    import pathlib
+    real_chmod = pathlib.Path.chmod
+    calls = {"n": 0}
+
+    def flaky_chmod(self, mode, **kw):
+        calls["n"] += 1
+        if self.name == "audit-2026-09-04.jsonl":
+            raise PermissionError("not yours")
+        return real_chmod(self, mode, **kw)
+
+    bad = d / "audit-2026-09-04.jsonl"
+    bad.write_text("{}\n")
+
+    pathlib.Path.chmod = flaky_chmod
+    try:
+        log = AuditLog(directory=d)      # must not raise
+        log.append(_make_entry())        # and must still work
+    finally:
+        pathlib.Path.chmod = real_chmod
+
+    assert _mode(good) & 0o077 == 0, "the good neighbour was skipped"

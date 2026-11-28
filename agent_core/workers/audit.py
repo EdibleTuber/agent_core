@@ -12,11 +12,14 @@ and an existing looser one is TIGHTENED on open -- see `_OWNER_ONLY_*` and
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_core.workers.types import AuditEntry
+
+logger = logging.getLogger(__name__)
 
 # Mirrors CaptureStore.open (agent_core/capture/store.py:91-94), which
 # already does exactly this for the capture store. The audit log holds the
@@ -54,6 +57,42 @@ class AuditLog:
         # that currently exists.
         self._directory.mkdir(parents=True, exist_ok=True, mode=_OWNER_ONLY_DIR)
         self._directory.chmod(_OWNER_ONLY_DIR)
+        self._tighten_existing_logs()
+
+    def _tighten_existing_logs(self) -> None:
+        """Repair the mode of day-files an older version left behind.
+
+        `append` fchmods only the file it is writing, which is only ever
+        TODAY's -- so without this every earlier day's file kept the
+        0o664 it was created with, and the historical trail is precisely
+        what an auditor reconstructs from. The exposure would have
+        survived the fix for all of the log except the current day.
+
+        Construction is the right place: an AuditLog is built once per
+        project per process start, so this is one chmod per existing
+        day-file at startup rather than per append.
+
+        A file that cannot be chmod-ed is a complaint, not a failure to
+        start. Refusing to construct would turn a permissions finding
+        into an outage, and losing the ability to audit at all is worse
+        than one stale mode -- so the loop carries on and the operator
+        gets a warning naming the file.
+        """
+        try:
+            existing = sorted(self._directory.glob("audit-*.jsonl"))
+        except OSError:
+            logger.warning("could not list %s to check audit log permissions",
+                           self._directory, exc_info=True)
+            return
+        for path in existing:
+            try:
+                if path.stat().st_mode & 0o077:
+                    path.chmod(_OWNER_ONLY_FILE)
+            except OSError:
+                logger.warning(
+                    "could not tighten permissions on %s; it stays readable or "
+                    "writable beyond its owner", path, exc_info=True,
+                )
 
     def append(self, entry: AuditEntry) -> None:
         """Append one entry to today's log file, owner-readable only."""
