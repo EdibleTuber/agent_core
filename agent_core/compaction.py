@@ -530,6 +530,19 @@ class CompactionRunner:
         self._pending = []
         truncate_markers(self._marker_path)
 
+    def enforce_replay_budget(self, conv) -> None:
+        """Budget-aware replay truncation (spec §4): SILENT B-shape eviction —
+        content survives on disk in history.jsonl; no capture, no marker, no
+        scheduling (replay stays a fast sync path; later assemblies re-tighten)."""
+        budget = self.history_budget
+        while len(conv._messages) > 1:
+            if self._estimator.estimate(conv._messages) <= budget:
+                break
+            end = self._policy.next_batch_end(conv._messages, 0)
+            if end is None:
+                break
+            conv._messages = conv._messages[end:]
+
     # -- scheduling (spec §4 deferred execution) ---------------------------
     def _schedule(self, pendings: list[_PendingBatch]) -> None:
         if not pendings:
