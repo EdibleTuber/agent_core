@@ -359,6 +359,8 @@ class CompactionRunner:
         self._summarizer = summarizer
         self._estimator = Estimator()
         self._policy = CompactionPolicy(config.compaction_batch_turns)
+        history_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        history_dir.chmod(0o700)
         self._marker_path = history_dir / "compactions.jsonl"
         self._confirmed: list[CompactionMarker] = load_markers(self._marker_path)
         self._pending: list[_PendingBatch] = []

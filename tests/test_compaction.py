@@ -300,3 +300,102 @@ def test_overflow_does_not_fire_when_stubbing_saves_it(tmp_path):
     tool_msg = next(m for m in out if m["role"] == "tool")
     assert len(tool_msg["content"]) <= 512 and "read_capture" in tool_msg["content"]
     assert tool_msg["tool_call_id"] == "1"  # pair structure preserved
+
+
+class FakeSummarizer:
+    def __init__(self, text="SUMMARY", boom=False):
+        self.text = text
+        self.boom = boom
+
+    async def summarize(self, messages):
+        if self.boom:
+            raise RuntimeError("model down")
+        return self.text
+
+
+def test_deferred_execution_pending_then_confirmed_upgrade(tmp_path):
+    store = FakeStore()
+    r = _runner(tmp_path, store=store, window=6_000, margin=0)  # total budget 1904 tokens
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+
+    async def drive():
+        out1 = r.assemble(conv, "SYS")   # loop running -> scheduled, NOT awaited
+        assert len(r._pending) >= 1
+        notice1 = next(m for m in out1 if "context compaction" in str(m.get("content")))
+        assert "recall refs pending" in notice1["content"]
+        assert "ref0" not in notice1["content"]  # no unconfirmed refs shipped (spec §4)
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if not r._pending:
+                break
+        assert not r._pending
+        out2 = r.assemble(conv, "SYS")
+        notice2 = next(m for m in out2 if "context compaction" in str(m.get("content")))
+        assert "capture refs: ref01" in notice2["content"]
+    asyncio.run(drive())
+
+
+def test_ladder_write_failure_drops_to_B(tmp_path):
+    store = FakeStore(fail_write=True)
+    r = _runner(tmp_path, store=store, window=6_000, margin=0)
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+    out = r.assemble(conv, "SYS")  # inline: failure handled inside the turn
+    assert not r._pending
+    assert r.confirmed()[-1].kind == "drop"
+    assert "older messages compacted" in r._render_notice()["content"]  # no refs claimed
+
+
+def test_ladder_confirm_false_drops_to_B(tmp_path):
+    store = FakeStore(fail_confirm=True)
+    r = _runner(tmp_path, store=store, window=6_000, margin=0)
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+    r.assemble(conv, "SYS")
+    assert r.confirmed()[-1].kind == "drop"
+
+
+def test_ladder_no_store_summarizer_mode_C(tmp_path):
+    r = _runner(tmp_path, store=None, summarizer=FakeSummarizer(text="they did things"),
+                window=6_000, margin=0)
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+    r.assemble(conv, "SYS")
+    m = r.confirmed()[-1]
+    assert m.kind == "summary" and m.summary_preview == "they did things" and m.refs == []
+
+
+def test_ladder_summarizer_failure_or_none_drops_to_B(tmp_path):
+    r = _runner(tmp_path, store=None, summarizer=FakeSummarizer(boom=True),
+                window=6_000, margin=0)
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+    r.assemble(conv, "SYS")
+    assert r.confirmed()[-1].kind == "drop"
+    r2 = _runner(tmp_path, store=None, summarizer=FakeSummarizer(text=None),
+                 window=6_000, margin=0)
+    conv2 = _conv(_u("y" * 16_000), _a("q"), _a("tail"))
+    r2.assemble(conv2, "SYS")
+    assert r2.confirmed()[-1].kind == "drop"
+
+
+def test_ladder_no_store_no_summarizer_drops_to_B(tmp_path):
+    r = _runner(tmp_path, store=None, summarizer=None, window=6_000, margin=0)
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+    r.assemble(conv, "SYS")
+    assert r.confirmed()[-1].kind == "drop"
+
+
+def test_marker_append_failure_keeps_session_state(tmp_path, caplog):
+    store = FakeStore()
+    r = _runner(tmp_path, store=store, window=6_000, margin=0)
+    r._marker_path = tmp_path / "chan"          # a DIRECTORY: append fails with OSError
+    conv = _conv(_u("x" * 16_000), _a("q"), _a("tail"))
+    r.assemble(conv, "SYS")
+    assert r.confirmed()[-1].kind == "spill"   # in-memory marker state stands (spec §6.4)
+    assert "marker append failed" in caplog.text
+
+
+def test_calibration_wires_through_note_usage(tmp_path):
+    r = _runner(tmp_path, store=FakeStore(), window=32_768)
+    conv = _conv(_u("hi"), _a("yo"))
+    r.assemble(conv, "SYS")                      # stashes last_request_estimate
+    before = r._estimator.multiplier
+    r.note_usage(2 * r._estimator.last_request_estimate)
+    assert r._estimator.multiplier == 2 * before  # per-channel multiplier applied
