@@ -271,3 +271,61 @@ def apply_markers(full_messages: list[dict],
         pos += m.count
     kept = [msg for i, msg in enumerate(full_messages) if i not in drop]
     return kept, applied
+
+
+class Summarizer:
+    """Port (spec §3.3): async (evicted) -> str | None. None or any exception
+    means mode B (spec §6.3). Consumers may inject their own or None."""
+
+    async def summarize(self, messages: list[dict]) -> str | None:
+        raise NotImplementedError
+
+
+_SUMMARY_PROMPT = (
+    "Summarize the following conversation excerpt into a compact factual note. "
+    "Preserve decisions, identifiers, file paths, numbers, and outcomes. "
+    "Attribute statements to speaker roles. Plain text only, no markup.\n\n"
+)
+
+
+class InferenceSummarizer(Summarizer):
+    """Default mode-C summarizer: per-message 512-char head slice, 16_384-char
+    total cap, output bounded by max_tokens (spec §3.3). The summary is
+    explicitly attributed context — never styled as assistant speech (spec §6)."""
+
+    HEAD_CHARS = 512
+    TOTAL_CHARS = 16_384
+
+    def __init__(self, inference, max_tokens: int) -> None:
+        self._inference = inference
+        self._max_tokens = max(max_tokens, 1)
+
+    def _serialize(self, messages: list[dict]) -> str:
+        parts: list[str] = []
+        total = 0
+        for m in messages:
+            if not isinstance(m, dict):
+                continue  # defensive: non-object history lines (CA7 class)
+            role = m.get("role") or "?"
+            content = str(m.get("content") or "")
+            if m.get("tool_calls"):
+                content += " [calls: " + json.dumps(m["tool_calls"], ensure_ascii=False) + "]"
+            line = f"{role}: {content[:self.HEAD_CHARS]}"
+            if total + len(line) > self.TOTAL_CHARS:
+                break
+            parts.append(line)
+            total += len(line)
+        return "\n".join(parts)
+
+    async def summarize(self, messages: list[dict]) -> str | None:
+        try:
+            result = await self._inference.complete(
+                messages=[{"role": "user",
+                           "content": _SUMMARY_PROMPT + self._serialize(messages)}],
+                max_tokens=self._max_tokens,
+            )
+            text = (getattr(result, "content", None) or "").strip()
+            return text or None
+        except Exception as exc:  # noqa: BLE001 — mode C degrades to B (spec §6.3)
+            logger.warning("compaction summarizer failed (degrading to B): %s", exc)
+            return None

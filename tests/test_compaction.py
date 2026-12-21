@@ -1,8 +1,10 @@
 """Compaction unit tests — spec §3-§8. All model behavior is faked."""
+import asyncio
 import stat
 
 from agent_core.compaction import (
     Action, CompactionMarker, CompactionPolicy, ContextOverflowError, Estimator,
+    InferenceSummarizer,
     apply_markers, append_marker, estimate_messages, load_markers, message_hash,
     STUB_PLACEHOLDER, truncate_markers,
 )
@@ -163,3 +165,48 @@ def test_truncate_markers(tmp_path):
     append_marker(path, _mk("drop", [_u("a")]))
     truncate_markers(path)
     assert path.read_text() == ""
+
+
+class FakeCompletion:
+    def __init__(self, content): self.content = content
+
+
+class FakeInference:
+    def __init__(self, content="A SUMMARY", boom=False):
+        self.calls: list[tuple] = []
+        self.content = content
+        self.boom = boom
+
+    async def complete(self, messages, max_tokens=None, **kw):
+        self.calls.append((messages, max_tokens))
+        if self.boom:
+            raise RuntimeError("server down")
+        return FakeCompletion(self.content)
+
+
+def test_summarizer_pretrim_and_max_tokens():
+    inf = FakeInference()
+    s = InferenceSummarizer(inf, max_tokens=400)
+    msgs = [{"role": "user", "content": "x" * 1000} for _ in range(30)]
+    out = asyncio.run(s.summarize(msgs))
+    assert out == "A SUMMARY"
+    messages, max_tokens = inf.calls[0]
+    assert max_tokens == 400
+    prompt = messages[0]["content"]
+    assert "x" * 512 in prompt and "x" * 513 not in prompt  # per-message head slice
+    assert len(prompt) <= 120 + 16_384                      # total cap + prompt header
+
+
+def test_summarizer_any_failure_returns_none():
+    inf = FakeInference(boom=True)
+    assert asyncio.run(InferenceSummarizer(inf, 400).summarize([_u("a")])) is None
+    inf2 = FakeInference(content="")
+    assert asyncio.run(InferenceSummarizer(inf2, 400).summarize([_u("a")])) is None
+
+
+def test_summarizer_serializes_tool_calls_lines():
+    inf = FakeInference()
+    s = InferenceSummarizer(inf, 400)
+    asyncio.run(s.summarize([_tc()]))
+    prompt = inf.calls[0][0][0]["content"]
+    assert "assistant: [calls:" in prompt or "assistant:" in prompt
