@@ -161,3 +161,25 @@ def test_handler_context_accepts_agent_and_emit():
     )
     assert ctx.agent is sentinel_agent
     assert ctx.emit is fake_emit
+
+
+def test_record_usage_calibrates_channel_compactor():
+    from agent_core.inference import Usage
+    from types import SimpleNamespace
+
+    class Recorder:
+        def __init__(self): self.tokens = []
+        def note_usage(self, prompt_tokens): self.tokens.append(prompt_tokens)
+
+    rec = Recorder()
+
+    class MyAgent(Agent):
+        name = "test"
+
+    agent = MyAgent()
+    agent.channels = SimpleNamespace(compactor_for=lambda cid: rec)
+    agent.record_usage("chan-1", Usage(prompt_tokens=1234, completion_tokens=10,
+                                       total_tokens=1244))
+    assert rec.tokens == [1234]
+    agent.record_usage("chan-1", None)     # IN3 no-op must still no-op
+    assert rec.tokens == [1234]
