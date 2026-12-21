@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.14.0] - 2026-12-21
+
+Token-budgeted context compaction (spec:
+docs/superpowers/specs/2026-12-20-context-compaction-design.md). For the first
+time `context_window_tokens` is read: every request assembled by
+`Conversation.get_messages_for_api` is estimated (chars/4, calibrated by real
+`prompt_tokens`), and over-budget windows degrade through spill-to-capture-store
+(A) -> model summary (C) -> deterministic drop (B) — eviction never fails a
+turn, `history.jsonl` stays append-only and complete, and all compaction state
+is per-channel (`<vault>/_channels/<agent>/<channel>/compactions.jsonl`). The
+choke point stays a sync, await-free critical section: over-budget events plan
+and evict synchronously, then schedule their I/O (deferred execution; the first
+post-overflow turn ships a count-only notice, capture refs appear once
+confirmed). `/context` is now a budget report.
+
+### Added
+- **`agent_core/compaction.py`** — Estimator, CompactionPolicy, CompactionMarker + `compactions.jsonl` (owner-only), InferenceSummarizer, CompactionRunner, `ContextOverflowError` (raised BEFORE sending when the irreducible window cannot fit; names the config keys; never returns `[]`).
+- **`CaptureStore.confirm(ref) -> bool`** — the §3.4 confirmation read routed to the writer thread: no SELECT or blob read on the caller loop.
+- **Config knobs** (env-loaded, validated): `context_safety_margin_tokens` (1024), `compaction_batch_turns` (8), `compaction_summary_max_tokens` (400). `context_window_tokens` is now enforced: config refuses a window with no history budget.
+- **Recall clamps** (Q20/CP5): `read_capture` `byte_budget` ∈ [1,16384], `offset` ∈ [0, len(body)]; `search_capture` `limit` ∈ [1,200].
+- **CA7 closed**: valid-JSON non-object history lines are skipped at replay instead of bricking every restart.
+
+### Changed
+- `/context` gains: history budget, calibrated estimate of the next request, multiplier, compaction batch state and mode.
+- `Conversation` gains an optional `compactor` field; `get_messages_for_api` delegates to it when wired. Standalone `Conversation` (compactor=None) behavior is unchanged, byte for byte.
+
+### Migration for consumers
+- None required for signatures: `get_messages_for_api` and `record_usage` keep their signatures and shapes; PARE and PAL run unmodified on 1.14.0. Adopting compaction is a version bump + pin move (PARE pins 1.13.0 today); handling `ContextOverflowError` as a wire Error is consumer-side (spec §11.3). Note: consumers hard-code 4096 request caps while budget math subtracts `max_response_tokens` — aligning them is a consumer-side follow-up.
+
 ## [1.13.1] - 2026-11-28
 
 The audit log — the tamper-evidence trail — is owner-only, and an existing
