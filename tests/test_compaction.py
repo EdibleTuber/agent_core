@@ -1,7 +1,9 @@
 """Compaction unit tests — spec §3-§8. All model behavior is faked."""
 from agent_core.compaction import (
-    ContextOverflowError, Estimator, estimate_messages, message_hash,
+    Action, CompactionPolicy, ContextOverflowError, Estimator,
+    estimate_messages, message_hash, STUB_PLACEHOLDER,
 )
+from agent_core.conversation import Conversation
 
 
 def _msg(role, content):
@@ -51,3 +53,56 @@ def test_estimator_absent_usage_keeps_multiplier_one():
     assert est.multiplier == 1.0
     est.note_usage(-1)
     assert est.multiplier == 1.0
+
+
+def _u(t): return {"role": "user", "content": t}
+def _a(t): return {"role": "assistant", "content": t}
+def _tc(): return {"role": "assistant", "content": None,
+                   "tool_calls": [{"id": "1", "name": "t", "arguments": "{}"}]}
+def _tr(): return {"role": "tool", "tool_call_id": "1", "content": "out"}
+
+
+def test_batch_boundaries_never_split_tool_pairs():
+    window = [_u("q1"), _tc(), _tr(), _a("a1"), _u("q2"), _a("a2")]
+    policy = CompactionPolicy(batch_turns=8)
+    actions, fits = policy.plan(window, budget=1, estimate=estimate_messages)
+    evicts = [a for a in actions if a.kind == "evict"]
+    assert evicts
+    for a in evicts:
+        assert Conversation._is_valid_window_start(window[a.start])
+        assert a.end < len(window) and Conversation._is_valid_window_start(window[a.end])
+    assert fits is False  # after evicting everything but the tail, budget=1 never fits
+
+
+def test_batch_turns_cap_counts_exchanges_not_messages():
+    window = [_u("1"), _a("1"), _u("2"), _a("2"), _u("3"), _a("3"), _u("4"), _a("4")]
+    policy = CompactionPolicy(batch_turns=2)
+    end = policy.next_batch_end(window, 0)
+    assert end == 2  # R3: batch_turns caps a batch at 2 oldest turn-start boundaries -> [0:2)
+
+
+def test_oversized_single_message_is_stubbed_in_place_with_pair_integrity():
+    policy = CompactionPolicy(batch_turns=8)
+    big = {"role": "tool", "tool_call_id": "1", "content": "x" * 40_000}
+    window = [_u("q"), _tc(), big]
+    actions, fits = policy.plan(window, budget=10_000, estimate=estimate_messages)
+    stubs = [a for a in actions if a.kind == "stub"]
+    assert stubs == [Action("stub", 2, 3)]
+    projected = policy.project(window, actions)
+    assert projected[2]["role"] == "tool" and projected[2]["tool_call_id"] == "1"
+    assert projected[2]["content"] == STUB_PLACEHOLDER
+    assert fits is True
+
+
+def test_plan_evicts_oldest_first_until_fit():
+    # 5 exchanges x ~90 tokens: total 450 > budget 400, but each message is at
+    # or under the oversized limit (0.25*400 = 100) -> eviction, not stubbing.
+    w = "e" * 356
+    window = [_u(w), _a(w), _u(w), _a(w), _u(w)]
+    policy = CompactionPolicy(batch_turns=1)
+    actions, fits = policy.plan(window, budget=400, estimate=estimate_messages)
+    assert fits is True
+    evicts = [a for a in actions if a.kind == "evict"]
+    assert evicts and evicts[0].start == 0
+    assert not [a for a in actions if a.kind == "stub"]
+    assert policy.project(window, actions) == window[1:]

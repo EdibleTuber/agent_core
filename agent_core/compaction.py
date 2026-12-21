@@ -75,3 +75,89 @@ class Estimator:
         ratio = prompt_tokens / served
         self.multiplier = max(MULTIPLIER_CLAMP[0], min(MULTIPLIER_CLAMP[1], ratio))
         logger.debug("compaction calibration channel multiplier -> %.3f", self.multiplier)
+
+
+@dataclass
+class Action:
+    """One compaction action on the window-snapshot range [start, end)."""
+    kind: str  # "stub" (in-place bounded stub) | "evict" (oldest batch out of memory)
+    start: int
+    end: int
+
+
+class CompactionPolicy:
+    """Pure decisions (spec §3.2): which oldest whole-exchange batch (at most
+    compaction_batch_turns exchanges) to evict, and which oversized single
+    messages get in-place stubs. Q13: boundaries snapped by
+    Conversation._is_valid_window_start — tool-call pairs never split."""
+
+    def __init__(self, batch_turns: int) -> None:
+        self.batch_turns = max(1, batch_turns)
+
+    @staticmethod
+    def _valid_starts(window: list[dict]) -> list[int]:
+        from agent_core.conversation import Conversation
+        return [i for i, m in enumerate(window)
+                if Conversation._is_valid_window_start(m)]
+
+    def next_batch_end(self, window: list[dict], pos: int) -> int | None:
+        """Exclusive end of the evictable batch starting at pos; None when no
+        split point exists (the remainder is one irreducible exchange). The
+        tail exchange at the returned boundary is always left in place."""
+        starts = [i for i in self._valid_starts(window) if i > pos]
+        if not starts:
+            return None
+        return starts[min(self.batch_turns - 1, len(starts) - 1)]
+
+    def stub_candidates(self, window: list[dict], budget: int,
+                        estimate) -> list[Action]:
+        # In-place stubbing applies to TOOL-role dumps only (spec §4's case is a
+        # tool dump; stubbing user/assistant text would corrupt conversation
+        # semantics). Oversized chat messages are handled by batch eviction.
+        limit = int(budget * OVERSIZED_FRACTION)
+        return [Action("stub", i, i + 1) for i, m in enumerate(window)
+                if m.get("role") == "tool" and estimate([m]) > limit]
+
+    def project(self, window: list[dict], actions: list[Action]) -> list[dict]:
+        """Window as it would be sent, with stubs/evictions applied (for
+        estimation). Stub copies keep role + pair structure (spec §4)."""
+        evicted = [False] * len(window)
+        stubbed: set[int] = set()
+        for a in actions:
+            if a.kind == "evict":
+                for i in range(a.start, a.end):
+                    evicted[i] = True
+            elif a.kind == "stub":
+                stubbed.add(a.start)
+        out: list[dict] = []
+        for i, m in enumerate(window):
+            if evicted[i]:
+                continue
+            if i in stubbed:
+                copy = {"role": m.get("role")}
+                if m.get("tool_call_id") is not None:
+                    copy["tool_call_id"] = m["tool_call_id"]
+                if m.get("tool_calls"):
+                    copy["tool_calls"] = m["tool_calls"]
+                copy["content"] = STUB_PLACEHOLDER
+                out.append(copy)
+            else:
+                out.append(m)
+        return out
+
+    def plan(self, window: list[dict], budget: int,
+             estimate) -> tuple[list[Action], bool]:
+        """(actions, fits): stub oversized singles, then evict the oldest batch
+        (repeatedly, if one batch is not enough to fit) until within budget.
+        At least the final exchange always survives; pairs never split; if even
+        the irreducible window exceeds budget, fits=False (runner raises)."""
+        actions = self.stub_candidates(window, budget, estimate)
+        while True:
+            est = estimate(self.project(window, actions))
+            if est <= budget:
+                return actions, True
+            last_end = max((a.end for a in actions if a.kind == "evict"), default=0)
+            end = self.next_batch_end(window, last_end)
+            if end is None or end >= len(window):
+                return actions, False
+            actions.append(Action("evict", last_end, end))
