@@ -1,13 +1,17 @@
 """Compaction unit tests — spec §3-§8. All model behavior is faked."""
 import asyncio
 import stat
+from types import SimpleNamespace
+
+import pytest
 
 from agent_core.compaction import (
-    Action, CompactionMarker, CompactionPolicy, ContextOverflowError, Estimator,
-    InferenceSummarizer,
+    Action, CompactionMarker, CompactionPolicy, CompactionRunner, ContextOverflowError,
+    Estimator, InferenceSummarizer,
     apply_markers, append_marker, estimate_messages, load_markers, message_hash,
     STUB_PLACEHOLDER, truncate_markers,
 )
+from agent_core.config import BaseConfig
 from agent_core.conversation import Conversation
 
 
@@ -210,3 +214,89 @@ def test_summarizer_serializes_tool_calls_lines():
     asyncio.run(s.summarize([_tc()]))
     prompt = inf.calls[0][0][0]["content"]
     assert "assistant: [calls:" in prompt or "assistant:" in prompt
+
+
+class FakeStore:
+    """Minimal stand-in with the write/confirm chain (Task 2 signature)."""
+    def __init__(self, fail_write=False, fail_confirm=False):
+        self.written: list = []
+        self.fail_write = fail_write
+        self.fail_confirm = fail_confirm
+
+    async def write(self, record):
+        if self.fail_write:
+            raise RuntimeError("writer dead")
+        self.written.append(record)
+        return f"ref{len(self.written):02d}"
+
+    async def confirm(self, ref):
+        if self.fail_confirm:
+            return False
+        return True
+
+
+def _conv(*msgs, depth=100, path=None):
+    from agent_core.conversation import Conversation
+    c = Conversation(history_depth=depth, history_path=path)
+    c._messages = list(msgs)
+    return c
+
+
+def _runner(tmp_path, *, store=None, summarizer=None, window=32_768,
+            margin=1_024, batch_turns=8, schemas=None):
+    cfg = BaseConfig(context_window_tokens=window, max_response_tokens=4_096,
+                     context_safety_margin_tokens=margin, compaction_batch_turns=batch_turns)
+    agent = SimpleNamespace(tool_executor=SimpleNamespace(
+        schemas=lambda: schemas if schemas is not None else []))
+    return CompactionRunner(config=cfg, channel_id="tchan",
+                            history_dir=tmp_path / "chan", agent=agent,
+                            store_provider=lambda: store, summarizer=summarizer)
+
+
+def test_within_budget_passthrough_is_the_old_list_exactly(tmp_path):
+    r = _runner(tmp_path)
+    conv = _conv(_u("hi"), _a("yo"))
+    out = r.assemble(conv, "SYS")
+    assert out == [{"role": "system", "content": "SYS"}, _u("hi"), _a("yo")]
+    assert not (tmp_path / "chan" / "compactions.jsonl").exists()  # zero cost
+
+
+def test_hysteresis_one_event_compacts_to_fit_then_nothing_more(tmp_path):
+    store = FakeStore()
+    # total budget 6000-4096 = 1904 tokens; the 4001-token first message forces
+    # eviction of the first batch (2 messages), leaving "tail".
+    big = "x" * 16_000
+    r = _runner(tmp_path, store=store, window=6_000, margin=0)
+    conv = _conv(_u(big), _a("q"), _a("tail"))
+    out1 = r.assemble(conv, "SYS")           # no loop -> inline execution
+    assert not r._pending
+    assert len(store.written) == 2
+    assert (tmp_path / "chan" / "compactions.jsonl").exists()
+    before = len(store.written)
+    out2 = r.assemble(conv, "SYS")
+    out3 = r.assemble(conv, "SYS")
+    assert len(store.written) == before      # under-budget turns do nothing
+    assert any("context compaction" in str(m.get("content")) for m in out2)
+
+
+def test_context_overflow_error_names_keys(tmp_path):
+    r = _runner(tmp_path, window=5_200, margin=1_024)  # window budget 100 tokens
+    conv = _conv(_a("tail message that is itself far too large for the window " * 40))
+    with pytest.raises(ContextOverflowError) as exc:
+        r.assemble(conv, "SYS")
+    msg = str(exc.value)
+    assert "CONTEXT_WINDOW_TOKENS" in msg and "MAX_RESPONSE_TOKENS" in msg
+    assert "largest component" in msg
+
+
+def test_overflow_does_not_fire_when_stubbing_saves_it(tmp_path):
+    store = FakeStore()
+    r = _runner(tmp_path, store=store, window=6_096, margin=0)  # window budget 2000 tokens
+    big = {"role": "tool", "tool_call_id": "1", "content": "y" * 60_000}
+    conv = _conv(_u("q"), _tc(), big, _a("final answer"))
+    out = r.assemble(conv, "SYS")   # no loop -> inline spill+confirm happens here
+    roles = [m["role"] for m in out]
+    assert roles[0] == "system" and "tool" in roles
+    tool_msg = next(m for m in out if m["role"] == "tool")
+    assert len(tool_msg["content"]) <= 512 and "read_capture" in tool_msg["content"]
+    assert tool_msg["tool_call_id"] == "1"  # pair structure preserved

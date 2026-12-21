@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from agent_core.capture.store import CaptureRecord
+
 logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 4
@@ -24,6 +26,7 @@ OVERSIZED_FRACTION = 0.25   # a single message over this share of the window is 
 STUB_PLACEHOLDER = "[oversized tool output compacted — recall with search_capture]"
 REF_NOTICE_CAP = 8
 MULTIPLIER_CLAMP = (0.5, 2.5)
+NOTICE_TOKEN_RESERVE = 64
 
 
 class ContextOverflowError(Exception):
@@ -329,3 +332,307 @@ class InferenceSummarizer(Summarizer):
         except Exception as exc:  # noqa: BLE001 — mode C degrades to B (spec §6.3)
             logger.warning("compaction summarizer failed (degrading to B): %s", exc)
             return None
+
+
+@dataclass
+class _PendingBatch:
+    kind: str  # "evict" | "stub"
+    messages: list[dict]
+    hashes: list[str]
+
+
+class CompactionRunner:
+    """The single I/O unit (spec §3.4), one per channel.
+
+    assemble() is the sync choke-point body (spec §4): estimate, plan, evict
+    memory synchronously, then SCHEDULE the I/O — via a task on the caller's
+    running loop, or inline asyncio.run() when no loop is running. Never await
+    anything from assemble()."""
+
+    def __init__(self, *, config, channel_id: str, history_dir: Path, agent,
+                 store_provider: Callable[[], Any],
+                 summarizer: "Summarizer | None" = None) -> None:
+        self._config = config
+        self._channel_id = channel_id
+        self._agent = agent
+        self._store_provider = store_provider
+        self._summarizer = summarizer
+        self._estimator = Estimator()
+        self._policy = CompactionPolicy(config.compaction_batch_turns)
+        self._marker_path = history_dir / "compactions.jsonl"
+        self._confirmed: list[CompactionMarker] = load_markers(self._marker_path)
+        self._pending: list[_PendingBatch] = []
+        self._tasks: set = set()  # strong refs to running tasks (no GC surprises)
+
+    # -- budget arithmetic (spec §5) --------------------------------------
+    def reserve_estimate(self) -> int:
+        """Tool-schemas component (the agent reference supplies the schemas).
+        The system-prompt component is counted per call inside the request
+        estimate — algebraically identical to spec §5's subtraction of
+        estimate(system + schemas) from the budget."""
+        executor = getattr(self._agent, "tool_executor", None)
+        schemas = executor.schemas() if executor is not None else []
+        return self._estimator.estimate_text(json.dumps(schemas, ensure_ascii=False))
+
+    @property
+    def history_budget(self) -> int:
+        c = self._config
+        return (c.context_window_tokens - c.max_response_tokens
+                - self.reserve_estimate() - c.context_safety_margin_tokens)
+
+    # -- the choke-point path (called only from get_messages_for_api) -----
+    def assemble(self, conv, system_prompt: str) -> list[dict]:
+        c = self._config
+        window = list(conv._messages)
+        request = self._request(system_prompt, window)
+        est = self._estimator.estimate(request) + self.reserve_estimate()
+        total_budget = c.context_window_tokens - c.max_response_tokens - c.context_safety_margin_tokens
+        if est <= total_budget:
+            self._estimator.note_served(est)
+            if not self._confirmed and not self._pending:
+                # Zero-cost passthrough: byte-identical to pre-compaction output.
+                return [{"role": "system", "content": system_prompt}] + list(conv._messages)
+            return request
+
+        # Over budget: plan + evict synchronously; schedule the I/O (spec §4).
+        overhead = (self.reserve_estimate()
+                    + self._estimator.estimate([{"role": "system", "content": system_prompt}])
+                    + NOTICE_TOKEN_RESERVE)
+        actions, fits = self._policy.plan(window, total_budget - overhead,
+                                          self._estimator.estimate)
+        if not fits:
+            projected = self._policy.project(window, actions)
+            irreducible = self._estimator.estimate(projected) + overhead
+            biggest = max(window or [{}], key=lambda m: self._estimator.estimate([m]))
+            raise ContextOverflowError(
+                f"irreducible request estimate {irreducible} tokens exceeds "
+                f"CONTEXT_WINDOW_TOKENS={c.context_window_tokens} "
+                f"(MAX_RESPONSE_TOKENS={c.max_response_tokens}, "
+                f"CONTEXT_SAFETY_MARGIN_TOKENS={c.context_safety_margin_tokens}, "
+                f"reserve~={self.reserve_estimate()}); largest component: "
+                f"{biggest.get('role')} message ~{self._estimator.estimate([biggest])} tokens")
+
+        pendings: list[_PendingBatch] = []
+        evicts = sorted([a for a in actions if a.kind == "evict"],
+                        key=lambda a: a.start, reverse=True)
+        covered = {i for a in evicts for i in range(a.start, a.end)}
+        for a in evicts:
+            msgs = window[a.start:a.end]
+            p = _PendingBatch("evict", msgs, [message_hash(m) for m in msgs])
+            self._pending.append(p)
+            pendings.append(p)
+            del conv._messages[a.start:a.end]  # right-to-left: snapshot indices stay valid
+        for a in actions:
+            if a.kind != "stub" or a.start in covered:
+                continue  # a spilled-away message needs no separate stub spill
+            m = window[a.start]
+            p = _PendingBatch("stub", [m], [message_hash(m)])
+            self._pending.append(p)
+            pendings.append(p)
+        self._schedule(pendings)
+
+        request = self._request(system_prompt, list(conv._messages))
+        self._estimator.note_served(self._estimator.estimate(request) + self.reserve_estimate())
+        return request
+
+    def _request(self, system_prompt: str, window: list[dict]) -> list[dict]:
+        notice = self._render_notice()
+        request = [{"role": "system", "content": system_prompt}]
+        if notice is not None:
+            request.append(notice)
+        request.extend(self._project(window))
+        return request
+
+    def note_usage(self, prompt_tokens: int) -> None:
+        self._estimator.note_usage(prompt_tokens)
+
+    # -- projection & notice rendering (fresh per call, spec §4) ----------
+    def _project(self, window: list[dict]) -> list[dict]:
+        confirmed_stubs = {m.first_hash: m for m in self._confirmed if m.kind == "stub"}
+        pending_stub_hashes = {h for p in self._pending if p.kind == "stub"
+                               for h in p.hashes}
+        out: list[dict] = []
+        for m in window:
+            h = message_hash(m)
+            mk = confirmed_stubs.get(h)
+            if mk is not None:
+                out.append(self._stub_copy(m, mk.refs))
+            elif h in pending_stub_hashes:
+                out.append(self._stub_copy(m, None))  # placeholder until confirmed
+            else:
+                out.append(m)
+        return out
+
+    @staticmethod
+    def _stub_copy(message: dict, refs: list[str] | None) -> dict:
+        copy = dict(message)  # role, tool_call_id, tool_calls all preserved (pair integrity)
+        if refs:
+            ref = refs[-1]
+            copy["content"] = (f"[tool output compacted — full text in capture; "
+                               f'read_capture(ref="{ref}") or search_capture()]')[:512]
+        else:
+            copy["content"] = STUB_PLACEHOLDER
+        return copy
+
+    def _render_notice(self) -> dict | None:
+        pending_msgs = sum(len(p.messages) for p in self._pending)
+        if not self._confirmed and not pending_msgs:
+            return None
+        parts: list[str] = []
+        compacted = sum(m.count for m in self._confirmed)
+        if compacted:
+            parts.append(f"{compacted} older messages compacted")
+        if pending_msgs:
+            parts.append(f"{pending_msgs} more compacted this turn (recall refs pending)")
+        refs = [r for m in self._confirmed for r in m.refs]
+        if len(refs) > REF_NOTICE_CAP:
+            parts.append(f"capture refs: {', '.join(refs[-REF_NOTICE_CAP:])} "
+                         f"(more via search_capture)")
+        elif refs:
+            parts.append(f"capture refs: {', '.join(refs)}")
+        preview_cap = self._config.compaction_summary_max_tokens * CHARS_PER_TOKEN
+        for preview in [m.summary_preview for m in self._confirmed if m.summary_preview][-2:]:
+            parts.append("summary: " + preview[:preview_cap])
+        return {"role": "system", "content": "[context compaction] " + "; ".join(parts)}
+
+    # -- /context + replay support ----------------------------------------
+    def budget_report(self) -> dict:
+        try:
+            store = self._store_provider()
+        except Exception:  # noqa: BLE001 — a report must not raise
+            store = None
+        mode = ("A (spill)" if store is not None
+                else "C (summarize)" if self._summarizer is not None
+                else "B (drop)")
+        return {
+            "history_budget": self.history_budget,
+            "context_window_tokens": self._config.context_window_tokens,
+            "max_response_tokens": self._config.max_response_tokens,
+            "reserve_estimate": self.reserve_estimate(),
+            "safety_margin": self._config.context_safety_margin_tokens,
+            "multiplier": round(self._estimator.multiplier, 3),
+            "last_request_estimate": self._estimator.last_request_estimate,
+            "confirmed_batches": len(self._confirmed),
+            "pending_batches": len(self._pending),
+            "mode": mode,
+        }
+
+    def confirmed(self) -> list[CompactionMarker]:
+        return list(self._confirmed)
+
+    def prune_confirmed(self, applied: list[CompactionMarker]) -> None:
+        self._confirmed = list(applied)
+
+    def clear_markers(self) -> None:
+        self._confirmed = []
+        self._pending = []
+        truncate_markers(self._marker_path)
+
+    # -- scheduling (spec §4 deferred execution) ---------------------------
+    def _schedule(self, pendings: list[_PendingBatch]) -> None:
+        if not pendings:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            for p in pendings:
+                task = loop.create_task(self._execute(p))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+        else:
+            for p in pendings:
+                asyncio.run(self._execute(p))
+
+    # -- the only async path: the ladder (spec §6) --------------------------
+    async def _execute(self, p: _PendingBatch) -> None:
+        try:
+            store = self._store_provider()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("compaction store lookup failed (channel=%s): %s",
+                         self._channel_id, exc)
+            store = None
+        if p.kind == "stub":
+            marker = await self._spill(p, store) if store is not None else CompactionMarker(
+                kind="stub", first_hash=p.hashes[0], last_hash=p.hashes[-1], count=1)
+            if marker.kind == "spill":
+                marker.kind = "stub"  # stub markers keep the stub shape for _project()
+        elif store is not None:
+            marker = await self._spill(p, store) or self._drop_marker(p)
+        elif self._summarizer is not None:
+            marker = await self._summarize(p, store) or self._drop_marker(p)
+        else:
+            marker = self._drop_marker(p)
+        self._confirmed.append(marker)
+        try:
+            self._pending.remove(p)
+        except ValueError:
+            pass
+        try:
+            append_marker(self._marker_path, marker)
+        except OSError as exc:
+            logger.error("compaction marker append failed (channel=%s, kind=%s, count=%d): %s "
+                         "-- in-memory state stands this session; the range may "
+                         "re-compact after restart", self._channel_id, marker.kind,
+                         marker.count, exc)
+
+    def _drop_marker(self, p: _PendingBatch) -> CompactionMarker:
+        return CompactionMarker(kind="drop", first_hash=p.hashes[0],
+                                last_hash=p.hashes[-1], count=len(p.messages))
+
+    async def _spill(self, p: _PendingBatch, store) -> "CompactionMarker | None":
+        """Mode A: one capture record per evicted message, each confirmed per
+        §3.4. Any write failure or failed confirmation -> None (ladder rule 2:
+        the batch becomes B; already-written captures remain harmless,
+        FTS-findable)."""
+        refs: list[str] = []
+        for m in p.messages:
+            record = CaptureRecord(
+                worker="compaction", tool="spill", session_id=None,
+                launch_ts=time.time(),
+                summary=f"[compacted {m.get('role')}] {str(m.get('content') or '')[:120]}",
+                body=json.dumps(m, ensure_ascii=False), rows=0, addrs=[])
+            try:
+                ref = await store.write(record)
+                ok = await store.confirm(ref)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("compaction spill write/confirm raised (channel=%s): %s",
+                               self._channel_id, exc)
+                return None
+            if not ok:
+                logger.warning("compaction spill confirm returned False (channel=%s); "
+                               "batch degrades to B", self._channel_id)
+                return None
+            refs.append(ref)
+        return CompactionMarker(kind="spill", first_hash=p.hashes[0],
+                                last_hash=p.hashes[-1], count=len(p.messages), refs=refs)
+
+    async def _summarize(self, p: _PendingBatch, store) -> "CompactionMarker | None":
+        """Mode C: one summary per batch (never per-turn, spec §6). Summary text
+        is stored as a capture record when a store is available (searchable);
+        the marker preview always carries it (restart needs no store I/O)."""
+        try:
+            text = await self._summarizer.summarize(p.messages)
+        except Exception as exc:  # noqa: BLE001 — ladder rule 3
+            logger.warning("compaction summarizer raised (channel=%s): %s",
+                           self._channel_id, exc)
+            text = None
+        if not text:
+            return None
+        cap = self._config.compaction_summary_max_tokens * CHARS_PER_TOKEN
+        refs: list[str] = []
+        if store is not None:
+            record = CaptureRecord(worker="compaction", tool="summary", session_id=None,
+                                   launch_ts=time.time(), summary=text[:120], body=text,
+                                   rows=len(p.messages), addrs=[])
+            try:
+                ref = await store.write(record)
+                if await store.confirm(ref):
+                    refs = [ref]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("compaction summary capture failed (channel=%s): %s",
+                               self._channel_id, exc)
+        return CompactionMarker(kind="summary", first_hash=p.hashes[0],
+                                last_hash=p.hashes[-1], count=len(p.messages),
+                                refs=refs, summary_preview=text[:cap])
