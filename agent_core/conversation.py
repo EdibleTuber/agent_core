@@ -19,6 +19,7 @@ class Conversation:
     history_depth: int
     history_path: Path | None = None
     overrides: dict[str, Any] = field(default_factory=dict)
+    compactor: Any | None = None  # wired CompactionRunner (compaction spec §3); None = legacy behavior, byte-identical
     _messages: list[dict] = field(default_factory=list)
 
     @property
@@ -81,8 +82,16 @@ class Conversation:
         self._truncate()
 
     def get_messages_for_api(self, system_prompt: str) -> list[dict]:
-        """Return message list for the inference API: system + history."""
-        return [{"role": "system", "content": system_prompt}] + self.messages
+        """Return message list for the inference API: system + history.
+
+        With a compactor wired (ChannelStore compaction_factory), budget
+        enforcement runs here — the sync, await-free choke point of the
+        compaction spec (§4): it estimates/plans/evicts and schedules I/O.
+        With compactor=None this method is byte-identical to pre-compaction.
+        """
+        if self.compactor is None:
+            return [{"role": "system", "content": system_prompt}] + self.messages
+        return self.compactor.assemble(self, system_prompt)
 
     def clear(self) -> None:
         """Reset the conversation: empty the in-memory window AND truncate the
@@ -91,6 +100,12 @@ class Conversation:
         self._messages.clear()
         if self.history_path is not None and self.history_path.exists():
             self.history_path.write_text("", encoding="utf-8")
+        if self.compactor is not None:
+            # Marker symmetry (spec §7): truncate markers only AFTER the history
+            # truncation is attempted, so a surviving history never loses its
+            # markers while keeping its content; stale markers (the failed-truncate
+            # case) are dropped by apply_markers' forward walk, never resurrected.
+            self.compactor.clear_markers()
 
     @staticmethod
     def _is_valid_window_start(message: dict) -> bool:
