@@ -161,3 +161,113 @@ class CompactionPolicy:
             if end is None or end >= len(window):
                 return actions, False
             actions.append(Action("evict", last_end, end))
+
+
+@dataclass
+class CompactionMarker:
+    kind: str  # "spill" | "summary" | "stub" | "drop"
+    first_hash: str
+    last_hash: str
+    count: int
+    refs: list[str] = field(default_factory=list)
+    summary_preview: str | None = None
+
+    def to_line(self) -> str:
+        return json.dumps({"kind": self.kind, "first_hash": self.first_hash,
+                           "last_hash": self.last_hash, "count": self.count,
+                           "refs": self.refs, "summary_preview": self.summary_preview},
+                          sort_keys=True)
+
+    @staticmethod
+    def from_line(line: str) -> "CompactionMarker | None":
+        try:
+            d = json.loads(line)
+            if not isinstance(d, dict):
+                raise ValueError("not an object")
+            return CompactionMarker(kind=d["kind"], first_hash=d["first_hash"],
+                                    last_hash=d["last_hash"], count=int(d["count"]),
+                                    refs=list(d.get("refs") or []),
+                                    summary_preview=d.get("summary_preview"))
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            logger.warning("compaction marker line malformed, skipping (%s): %r",
+                           exc, line[:80])
+            return None
+
+
+def load_markers(path: Path) -> list[CompactionMarker]:
+    """Marker file is the window-reconstruction payload: restart never needs
+    store I/O (spec §7). Malformed lines skip, never brick (CA7 lesson)."""
+    if not path.exists():
+        return []
+    out: list[CompactionMarker] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            m = CompactionMarker.from_line(line)
+            if m is not None:
+                out.append(m)
+    except OSError as exc:
+        logger.error("compaction markers unreadable at %s: %s", path, exc)
+    return out
+
+
+def append_marker(path: Path, marker: CompactionMarker) -> None:
+    """Owner-only append, X9 pattern (conversation.py:28-47 shape): dir mode= +
+    chmod, os.open so the file is never briefly group-writable, fchmod repair."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.chmod(0o700)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(marker.to_line() + "\n")
+
+
+def truncate_markers(path: Path) -> None:
+    if path.exists():
+        path.write_text("", encoding="utf-8")
+
+
+def apply_markers(full_messages: list[dict],
+                  markers: list[CompactionMarker]) -> tuple[list[dict], list[CompactionMarker]]:
+    """Forward walk over the replayed history (spec §7: hash-keyed ranges, CA7).
+
+    spill/summary/drop markers apply as contiguous ranges from the head; stub
+    markers match one message by hash anywhere. The first stale non-stub marker
+    invalidates every later marker — the resurrection guard: after a failed
+    truncate (clear(), CA2 shape) stale markers describe ranges that no longer
+    exist and are dropped instead of resurrecting content. A spill range that
+    covers an earlier stub's message subsumes (drops) that stub marker so
+    notice counts do not double-count.
+    """
+    pos = 0
+    drop: set[int] = set()
+    applied: list[CompactionMarker] = []
+    for m in markers:
+        if m.kind == "stub":
+            found = next((i for i, msg in enumerate(full_messages)
+                          if i not in drop and message_hash(msg) == m.first_hash), None)
+            if found is None:
+                break  # stale; everything after is suspect
+            drop.add(found)
+            applied.append(m)
+            pos = max(pos, found)
+            continue
+        if m.count <= 0 or pos + m.count > len(full_messages):
+            break
+        if (message_hash(full_messages[pos]) != m.first_hash
+                or message_hash(full_messages[pos + m.count - 1]) != m.last_hash):
+            logger.warning("compaction marker stale at position %d (kind=%s); "
+                           "dropping it and all later markers", pos, m.kind)
+            break
+        for j in range(pos, pos + m.count):
+            hj = message_hash(full_messages[j])
+            for sm in list(applied):
+                if sm.kind == "stub" and sm.first_hash == hj:
+                    applied.remove(sm)
+        drop.update(range(pos, pos + m.count))
+        applied.append(m)  # NOTE: plan snippet omits this line; required for tests
+        pos += m.count
+    kept = [msg for i, msg in enumerate(full_messages) if i not in drop]
+    return kept, applied

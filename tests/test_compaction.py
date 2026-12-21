@@ -1,7 +1,10 @@
 """Compaction unit tests — spec §3-§8. All model behavior is faked."""
+import stat
+
 from agent_core.compaction import (
-    Action, CompactionPolicy, ContextOverflowError, Estimator,
-    estimate_messages, message_hash, STUB_PLACEHOLDER,
+    Action, CompactionMarker, CompactionPolicy, ContextOverflowError, Estimator,
+    apply_markers, append_marker, estimate_messages, load_markers, message_hash,
+    STUB_PLACEHOLDER, truncate_markers,
 )
 from agent_core.conversation import Conversation
 
@@ -106,3 +109,57 @@ def test_plan_evicts_oldest_first_until_fit():
     assert evicts and evicts[0].start == 0
     assert not [a for a in actions if a.kind == "stub"]
     assert policy.project(window, actions) == window[1:]
+
+
+def _mk(kind, msgs, refs=None, preview=None):
+    return CompactionMarker(kind=kind, first_hash=message_hash(msgs[0]),
+                            last_hash=message_hash(msgs[-1]), count=len(msgs),
+                            refs=list(refs or []), summary_preview=preview)
+
+
+def test_marker_roundtrip(tmp_path):
+    path = tmp_path / "compactions.jsonl"
+    m = _mk("spill", [_u("a"), _a("b")], refs=["r1", "r2"])
+    append_marker(path, m)
+    loaded = load_markers(path)
+    assert loaded[0].kind == "spill" and loaded[0].refs == ["r1", "r2"]
+    # CA7-shape robustness: a malformed line is skipped, never fatal.
+    path.write_text(path.read_text() + "not json at all\n", encoding="utf-8")
+    assert len(load_markers(path)) == 1
+
+
+def test_marker_file_owner_only(tmp_path):
+    path = tmp_path / "sub" / "compactions.jsonl"
+    append_marker(path, _mk("drop", [_u("a")]))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.parent.stat().st_mode & 0o077 == 0  # append_marker tightens the dir chain (X9)
+
+
+def test_apply_markers_forward_walk_prunes_and_stops_at_stale():
+    msgs = [_u("1"), _a("1"), _u("2"), _a("2")]
+    m1 = _mk("spill", msgs[0:2], refs=["r1"])
+    m2 = _mk("spill", msgs[2:4], refs=["r2"])
+    kept, applied = apply_markers(msgs, [m1, m2])
+    assert kept == [] and len(applied) == 2
+    # A stale marker (range absent) invalidates it and everything after it.
+    bad = _mk("spill", [_u("nope"), _a("nope")])
+    kept, applied = apply_markers(msgs, [m1, bad, m2])
+    assert applied == [m1]
+    assert kept == msgs[2:]
+
+
+def test_apply_markers_stub_markers_match_by_hash_anywhere_and_are_subsumed():
+    msgs = [_u("1"), _a("1"), _u("2"), _a("2")]
+    stub = _mk("stub", [_u("2")], refs=["s1"])
+    evict = _mk("spill", msgs[2:4], refs=["r1"])
+    kept, applied = apply_markers(msgs, [stub, evict])
+    assert kept == [_u("1"), _a("1")]
+    # The later spill subsumed the earlier stub: only the spill marker applies.
+    assert applied == [evict]
+
+
+def test_truncate_markers(tmp_path):
+    path = tmp_path / "compactions.jsonl"
+    append_marker(path, _mk("drop", [_u("a")]))
+    truncate_markers(path)
+    assert path.read_text() == ""

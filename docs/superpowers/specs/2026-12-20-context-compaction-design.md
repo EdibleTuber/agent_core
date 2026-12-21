@@ -148,7 +148,7 @@ messages after compaction; depth never buys retention past budget. Existing dept
 
 Ladder rules — compaction may degrade, but never fails a turn:
 1. Store bound → A.
-2. Spill write fails or fails confirmation (`get` after `write`) → this batch becomes B,
+2. Spill write fails or fails confirmation (`confirm` after `write`, §3.4) → this batch becomes B,
    logged with channel and count. (CP2's landed rollback guarantees a failed spill cannot
    poison the next capture; CP6's landed logging makes store faults visible.)
 3. No store → C if a summarizer is wired (agent_core's default is wired from
@@ -163,7 +163,7 @@ Ladder rules — compaction may degrade, but never fails a turn:
 `<vault>/_channels/<agent>/<channel>/compactions.jsonl`, append-only, owner-only (0o600 file
 in the 0o700 chain created by the landed X9 pattern — os.open + fchmod at creation).
 
-Record shape: `{"kind": "spill"|"summary"|"stub", "first_hash": str, "last_hash": str,
+Record shape: `{"kind": "spill"|"summary"|"stub"|"drop", "first_hash": str, "last_hash": str,
 "count": int, "refs": [...], "summary_preview": str?}` — `first_hash`/`last_hash` are content
 hashes of the range's boundary messages (stable across replay's line-skipping). The capture
 records are the recall payload; the marker is the window-reconstruction payload (restart must
@@ -242,7 +242,7 @@ Baseline to hold: current suite (measured 1189 passed / 9 skipped after Wave 3.5
 New `tests/test_compaction.py`, all model behavior faked: Estimator and calibration
 multiplier; policy batch planning (pair integrity across every eviction, budget-over-depth
 precedence); the full ladder edge-by-edge (A with fake store; C with fake summarizer;
-write-OK-get-fails → B; summarizer `None` → B; marker-append failure); oversized-single-
+write-OK-confirm-fails → B; summarizer `None` → B; marker-append failure); oversized-single-
 message in-place stub with pair integrity; `ContextOverflowError` both ways (fires when
 irreducible; does not fire when stubbing saves it); within-budget passthrough is zero-cost
 (no marker, no spill, no summarizer call); hysteresis (one over-budget event compacts one
