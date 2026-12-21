@@ -112,3 +112,19 @@ async def test_error_result_captured_but_never_substituted(tmp_path):
     result = await pool.call_tool("frida", "read_memory", {}, ctx=None)
     assert result.isError is True
     assert len(layer.store.recent()) == 1
+
+class _FailingLayer:
+    """Capture layer whose store writer is dead: maybe_substitute raises."""
+    async def maybe_substitute(self, worker, tool, result, *, substitute, session_id=None):
+        raise RuntimeError("capture store writer thread is not running")
+
+
+@pytest.mark.asyncio
+async def test_a_capture_failure_after_a_completed_dispatch_returns_the_real_result(tmp_path):
+    """CP7: the dispatch completed (side effects ran, audit entry made) — a
+    capture-store fault must never be reported to the model as a failed tool
+    call. The real payload must come through."""
+    pool = _pool(_FailingLayer(), tmp_path)
+    result = await pool.call_tool("frida", "read_memory", {}, ctx=None)
+    assert result.isError is False
+    assert "ab" * 2000 in stringify_result(result)  # real payload, not an error string

@@ -90,3 +90,51 @@ def test_load_config_invalid_int_raises_with_field_name(monkeypatch):
     monkeypatch.setenv("PAL_HISTORY_DEPTH", "banana")
     with pytest.raises(ValueError, match="PAL_HISTORY_DEPTH"):
         load_config(BaseConfig, agent_name="pal")
+
+
+def test_load_config_negative_history_depth_raises(monkeypatch):
+    monkeypatch.setenv("PAL_HISTORY_DEPTH", "-1")
+    with pytest.raises(ValueError, match="HISTORY_DEPTH"):
+        load_config(BaseConfig, agent_name="pal")
+
+
+def test_load_config_zero_history_depth_loads(monkeypatch):
+    monkeypatch.setenv("PAL_HISTORY_DEPTH", "0")
+    cfg = load_config(BaseConfig, agent_name="pal")
+    assert cfg.history_depth == 0
+
+
+def test_compaction_config_defaults():
+    cfg = load_config(BaseConfig, agent_name="test")
+    assert cfg.context_safety_margin_tokens == 1024
+    assert cfg.compaction_batch_turns == 8
+    assert cfg.compaction_summary_max_tokens == 400
+
+
+def test_compaction_config_env_override(monkeypatch):
+    monkeypatch.setenv("TEST_CONTEXT_SAFETY_MARGIN_TOKENS", "2048")
+    monkeypatch.setenv("TEST_COMPACTION_BATCH_TURNS", "3")
+    monkeypatch.setenv("TEST_COMPACTION_SUMMARY_MAX_TOKENS", "256")
+    cfg = load_config(BaseConfig, agent_name="test")
+    assert (cfg.context_safety_margin_tokens, cfg.compaction_batch_turns,
+            cfg.compaction_summary_max_tokens) == (2048, 3, 256)
+
+
+@pytest.mark.parametrize("env,bad", [
+    ("TEST_CONTEXT_SAFETY_MARGIN_TOKENS", "-1"),
+    ("TEST_COMPACTION_BATCH_TURNS", "0"),
+    ("TEST_COMPACTION_SUMMARY_MAX_TOKENS", "0"),
+])
+def test_compaction_config_rejects_bad_values(monkeypatch, env, bad):
+    monkeypatch.setenv(env, bad)
+    with pytest.raises(ValueError) as exc:
+        load_config(BaseConfig, agent_name="test")
+    assert env in str(exc.value)
+
+
+def test_config_rejects_window_with_no_history_budget(monkeypatch):
+    # 2048 - max_response 4096 - margin 1024 leaves nothing for history.
+    monkeypatch.setenv("TEST_CONTEXT_WINDOW_TOKENS", "2048")
+    with pytest.raises(ValueError) as exc:
+        load_config(BaseConfig, agent_name="test")
+    assert "CONTEXT_WINDOW_TOKENS" in str(exc.value)

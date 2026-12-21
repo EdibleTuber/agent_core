@@ -32,6 +32,7 @@ class BaseConfig:
     socket_path: Path | None = None
     history_depth: int = 50
     context_window_tokens: int = 32768
+    context_safety_margin_tokens: int = 1024
     vault_path: Path = field(default_factory=lambda: Path.home() / "vault")
     collection_id: str = "vault"
     username: str = "user"
@@ -39,6 +40,8 @@ class BaseConfig:
     fetch_max_bytes: int = 2_000_000
     fetch_timeout: int = 30
     max_response_tokens: int = 4096
+    compaction_batch_turns: int = 8
+    compaction_summary_max_tokens: int = 400
     batch_enabled: bool = False
     batch_inference_url: str = "http://127.0.0.1:11434"
     batch_model: str = "Qwen3.5-35B-A3B-Q4_K_M"
@@ -108,6 +111,32 @@ def load_config(
                 f"invalid value for {env_name}: {raw!r} ({exc})",
             ) from exc
     cfg = config_cls(**kwargs)
+    if cfg.history_depth < 0:
+        raise ValueError(
+            f"invalid value for {prefix}HISTORY_DEPTH: "
+            f"history_depth must be >= 0 (got {cfg.history_depth})"
+        )
+    if cfg.context_safety_margin_tokens < 0:
+        raise ValueError(
+            f"invalid value for {prefix}CONTEXT_SAFETY_MARGIN_TOKENS: "
+            f"must be >= 0 (got {cfg.context_safety_margin_tokens})"
+        )
+    if cfg.compaction_batch_turns < 1:
+        raise ValueError(
+            f"invalid value for {prefix}COMPACTION_BATCH_TURNS: "
+            f"must be >= 1 (got {cfg.compaction_batch_turns})"
+        )
+    if cfg.compaction_summary_max_tokens < 1:
+        raise ValueError(
+            f"invalid value for {prefix}COMPACTION_SUMMARY_MAX_TOKENS: "
+            f"must be >= 1 (got {cfg.compaction_summary_max_tokens})"
+        )
+    if cfg.context_window_tokens <= cfg.max_response_tokens + cfg.context_safety_margin_tokens:
+        raise ValueError(
+            f"invalid value for {prefix}CONTEXT_WINDOW_TOKENS: {cfg.context_window_tokens} "
+            f"leaves no history budget after MAX_RESPONSE_TOKENS={cfg.max_response_tokens} "
+            f"+ CONTEXT_SAFETY_MARGIN_TOKENS={cfg.context_safety_margin_tokens}"
+        )
     if cfg.socket_path is None:
         cfg.socket_path = _default_socket_path(agent_name)
     return cfg

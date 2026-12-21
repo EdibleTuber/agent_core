@@ -8,6 +8,7 @@ The in-memory window is bounded; the on-disk log grows unbounded.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ class Conversation:
     history_depth: int
     history_path: Path | None = None
     overrides: dict[str, Any] = field(default_factory=dict)
+    compactor: Any | None = None  # wired CompactionRunner (compaction spec §3); None = legacy behavior, byte-identical
     _messages: list[dict] = field(default_factory=list)
 
     @property
@@ -25,11 +27,24 @@ class Conversation:
         return list(self._messages)
 
     def _append_to_history_file(self, message: dict) -> None:
-        """Append a single message to the history JSONL file, if configured."""
+        """Append a single message to the history JSONL file, if configured.
+
+        Owner-only, mirroring the shipped contract in workers/audit.py: mode= AND
+        chmod (mode= cannot fix an already-existing dir that exist_ok=True accepts),
+        and os.open so a new file is never briefly group-writable between creation
+        and a chmod.
+        """
         if self.history_path is None:
             return
-        self.history_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.history_path.open("a", encoding="utf-8") as f:
+        self.history_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.history_path.parent.chmod(0o700)
+        fd = os.open(
+            self.history_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)  # repairs a file an older version left loose
             f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
     def add_user(self, text: str) -> None:
@@ -67,8 +82,16 @@ class Conversation:
         self._truncate()
 
     def get_messages_for_api(self, system_prompt: str) -> list[dict]:
-        """Return message list for the inference API: system + history."""
-        return [{"role": "system", "content": system_prompt}] + self.messages
+        """Return message list for the inference API: system + history.
+
+        With a compactor wired (ChannelStore compaction_factory), budget
+        enforcement runs here — the sync, await-free choke point of the
+        compaction spec (§4): it estimates/plans/evicts and schedules I/O.
+        With compactor=None this method is byte-identical to pre-compaction.
+        """
+        if self.compactor is None:
+            return [{"role": "system", "content": system_prompt}] + self.messages
+        return self.compactor.assemble(self, system_prompt)
 
     def clear(self) -> None:
         """Reset the conversation: empty the in-memory window AND truncate the
@@ -77,6 +100,12 @@ class Conversation:
         self._messages.clear()
         if self.history_path is not None and self.history_path.exists():
             self.history_path.write_text("", encoding="utf-8")
+        if self.compactor is not None:
+            # Marker symmetry (spec §7): truncate markers only AFTER the history
+            # truncation is attempted, so a surviving history never loses its
+            # markers while keeping its content; stale markers (the failed-truncate
+            # case) are dropped by apply_markers' forward walk, never resurrected.
+            self.compactor.clear_markers()
 
     @staticmethod
     def _is_valid_window_start(message: dict) -> bool:

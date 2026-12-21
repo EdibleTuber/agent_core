@@ -1,4 +1,7 @@
+import asyncio
 import json
+from types import SimpleNamespace
+
 import pytest
 from agent_core.capture.store import CaptureStore, CaptureRecord
 from agent_core.capture.tools import SearchCapture, ReadCapture
@@ -55,3 +58,45 @@ async def test_read_capture_absent_ref_returns_sentinel():
     out = await ReadCapture().run({}, _Ctx(_Agent(store)))
     doc = json.loads(out)
     assert doc["expired"] is True
+
+
+def test_read_capture_clamps_byte_budget_and_offset(tmp_path):
+    store = CaptureStore.open(tmp_path / "c.db")
+    ctx = SimpleNamespace(agent=SimpleNamespace(capture_store=store))
+
+    async def drive():
+        ref = await store.write(CaptureRecord(worker="w", tool="t", session_id=None,
+                                              launch_ts=0.0, summary="s",
+                                              body="z" * 20_000, rows=0, addrs=[]))
+        await store.confirm(ref)
+        out = json.loads(await ReadCapture().run({"ref": ref, "byte_budget": 10**9}, ctx))
+        assert len(out["text"]) <= 16_384
+        out2 = json.loads(await ReadCapture().run({"ref": ref, "offset": 10**9}, ctx))
+        assert out2["text"] == ""
+        out3 = json.loads(await ReadCapture().run({"ref": ref, "offset": -5}, ctx))
+        assert out3["text"].startswith("z")
+        out4 = json.loads(await ReadCapture().run({"ref": ref, "byte_budget": 0}, ctx))
+        assert len(out4["text"]) >= 1
+    asyncio.run(drive())
+    store.close()
+
+
+def test_search_capture_clamps_limit(tmp_path):
+    from types import SimpleNamespace
+
+    class LimitSpy:
+        def __init__(self): self.limits = []
+        def recent(self, limit): self.limits.append(limit); return []
+        def search(self, **kw): self.limits.append(kw["limit"]); return []
+
+    spy = LimitSpy()
+    ctx = SimpleNamespace(agent=SimpleNamespace(capture_store=spy))
+
+    async def drive():
+        await SearchCapture().run({"text": "q", "limit": 10**9}, ctx)
+        await SearchCapture().run({"text": "q", "limit": 0}, ctx)
+        await SearchCapture().run({"limit": 10**9}, ctx)   # recent mode
+    asyncio.run(drive())
+    assert spy.limits[0] == 200
+    assert spy.limits[1] == 1
+    assert spy.limits[2] == 20   # recent path keeps its own min(…, 20) cap

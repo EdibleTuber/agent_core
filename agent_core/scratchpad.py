@@ -7,6 +7,7 @@ prevent drift into a second wiki.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -78,8 +79,12 @@ class Scratchpad:
                 max_bytes=self._max_bytes,
             )
         path = self._path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.chmod(0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(content)
         if self._commit_callback is not None:
             try:
                 self._commit_callback(path, f"scratch: update {self._channel_id}")

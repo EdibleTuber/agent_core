@@ -15,6 +15,9 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from typing import Any, Callable
+
+from agent_core.compaction import apply_markers
 from agent_core.conversation import Conversation
 
 logger = logging.getLogger(__name__)
@@ -35,9 +38,11 @@ class ChannelStore:
         vault_path: Path,
         agent_name: str,
         history_depth: int,
+        compaction_factory: Callable[[str, Path], Any] | None = None,
     ) -> None:
         self._channels_dir = vault_path / "_channels" / agent_name
         self._history_depth = history_depth
+        self._compaction_factory = compaction_factory
         self._cache: dict[str, Conversation] = {}
         self._lock = asyncio.Lock()
 
@@ -50,12 +55,30 @@ class ChannelStore:
                 return self._cache[channel_id]
 
             channel_dir = self._channels_dir / channel_id
-            channel_dir.mkdir(parents=True, exist_ok=True)
             history_path = channel_dir / "history.jsonl"
-
+            # Owner-only chain: pathlib's mkdir applies `mode` only to the final
+            # component, and exist_ok=True silently accepts pre-existing loose dirs
+            # (workers/audit.py rationale applies verbatim — see its lines 42-57).
+            channels_agent_dir = self._channels_dir          # vault/_channels/<agent>
+            channels_parent_dir = self._channels_dir.parent  # vault/_channels
+            channels_parent_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            channels_parent_dir.chmod(0o700)
+            channels_agent_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            channels_agent_dir.chmod(0o700)
+            channel_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            channel_dir.chmod(0o700)
+            if history_path.exists() and history_path.stat().st_mode & 0o077:
+                try:
+                    history_path.chmod(0o600)
+                except OSError as exc:
+                    logger.warning("could not tighten permissions on %s: %s", history_path, exc)
+            compactor = None
+            if self._compaction_factory is not None:
+                compactor = self._compaction_factory(channel_id, channel_dir)
             conv = Conversation(
                 history_depth=self._history_depth,
                 history_path=history_path,
+                compactor=compactor,
             )
 
             if history_path.exists():
@@ -77,6 +100,7 @@ class ChannelStore:
             self._rename_corrupt(history_path)
             return
 
+        messages: list[dict] = []
         for lineno, line in enumerate(raw.splitlines(), 1):
             line = line.strip()
             if not line:
@@ -89,8 +113,30 @@ class ChannelStore:
                     history_path.parent.name, lineno,
                 )
                 continue
-            conv._messages.append(message)
+            if not isinstance(message, dict):
+                # CA7 (closed here): a valid-JSON non-object used to brick every
+                # restart in _is_valid_window_start; compaction ranges also key on
+                # message dicts, so only objects enter the window.
+                logger.warning(
+                    "channel %s history.jsonl line %d is not an object, skipping",
+                    history_path.parent.name, lineno,
+                )
+                continue
+            messages.append(message)
+        if conv.compactor is not None:
+            kept, applied = apply_markers(messages, conv.compactor.confirmed())
+            conv.compactor.prune_confirmed(applied)
+            messages = kept
+        conv._messages = messages
         conv._truncate()
+        if conv.compactor is not None:
+            conv.compactor.enforce_replay_budget(conv)
+
+    def compactor_for(self, channel_id: str) -> Any | None:
+        """Sync lookup for Agent.record_usage calibration and /context (spec §3.1, §9).
+        None when the channel is uncached or has no compactor."""
+        conv = self._cache.get(channel_id)
+        return getattr(conv, "compactor", None) if conv is not None else None
 
     def _rename_corrupt(self, history_path: Path) -> None:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

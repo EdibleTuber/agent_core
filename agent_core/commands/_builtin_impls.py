@@ -609,4 +609,24 @@ class Context(Command):
         lines.append(f"  Scratchpad:     {scratchpad_bytes:>8}")
         lines.append(f"  Approx total:   {request_bytes:>8}")
 
+        compactor = None
+        channels = getattr(agent, "channels", None)
+        if channels is not None:
+            compactor = getattr(channels, "compactor_for", lambda _cid: None)(ctx.channel_id)
+        if compactor is not None:
+            report = compactor.budget_report()
+            lines += [
+                "",
+                f"Compaction budget: {report['history_budget']} tokens "
+                f"(window {report['context_window_tokens']} - response "
+                f"{report['max_response_tokens']} - reserve {report['reserve_estimate']} "
+                f"- margin {report['safety_margin']})",
+                f"Next request estimate: {report['last_request_estimate']} tokens "
+                f"(multiplier {report['multiplier']:.2f})",
+                f"Compaction state: {report['confirmed_batches']} confirmed batches, "
+                f"{report['pending_batches']} pending, mode {report['mode']}",
+            ]
+        else:
+            lines += ["", "Compaction: not wired for this conversation"]
+
         yield ResponseMessage(text="\n".join(lines))

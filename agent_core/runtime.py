@@ -95,10 +95,24 @@ def run_daemon(
     agent.allowlist = AllowlistManager(config.vault_path, agent_name=agent.name)
     agent.approval_registry = ApprovalRegistry()
     agent.tool_approval_registry = ToolApprovalRegistry()
+    def _compactor_for_channel(channel_id: str, channel_dir):
+        # Lazy factory: invoked at first channel access, by which time
+        # agent.inference (constructed below) exists.
+        from agent_core.compaction import CompactionRunner, InferenceSummarizer
+        return CompactionRunner(
+            config=config,
+            channel_id=channel_id,
+            history_dir=channel_dir,
+            agent=agent,
+            store_provider=lambda: getattr(agent, "capture_store", None),
+            summarizer=InferenceSummarizer(
+                agent.inference, config.compaction_summary_max_tokens),
+        )
     agent.channels = ChannelStore(
         vault_path=config.vault_path,
         agent_name=agent.name,
         history_depth=config.history_depth,
+        compaction_factory=_compactor_for_channel,
     )
     agent.inference = InferenceClient(
         base_url=config.inference_url, model=config.model,

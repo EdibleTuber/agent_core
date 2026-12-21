@@ -31,7 +31,9 @@ class SearchCapture(Tool):
         worker = args.get("worker", "") or ""
         field = args.get("field", "") or ""
         contains = args.get("contains", "") or ""
-        limit = int(args.get("limit") or 50)
+        raw = args.get("limit")
+        limit = 50 if raw is None else int(raw)
+        limit = max(1, min(limit, 200))          # Q20 clamp (CP5): search limit bound [1,200]
         if not any([text, worker, field, contains]):
             return json.dumps({"recent": store.recent(limit=min(limit, 20))})
         hits = store.search(text=text, worker=worker, field=field, contains=contains, limit=limit)
@@ -67,6 +69,8 @@ class ReadCapture(Tool):
         offset = int(args.get("offset") or 0)
         budget = int(args.get("byte_budget") or 3072)
         body = row["body"] or ""
+        offset = max(0, min(offset, len(body)))  # Q20 clamp: offset in [0, len(body)]
+        budget = max(1, min(budget, 16_384))     # Q20 clamp: byte_budget in [1, 16384]
         window = body[offset:offset + budget]
         next_offset = offset + len(window)
         return json.dumps({

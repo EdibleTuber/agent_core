@@ -245,3 +245,17 @@ def test_attach_registries_includes_builtins():
     assert "context" in cmd_names
 
     assert hasattr(a, "prompt_builder")
+
+
+def test_runtime_wires_compaction_per_channel(monkeypatch, tmp_path):
+    monkeypatch.setenv("TEST_VAULT_PATH", str(tmp_path))
+    monkeypatch.setenv("TEST_SOCKET_PATH", str(tmp_path / "test.sock"))
+    with patch("agent_core.runtime.asyncio.run"):
+        agent = _StubAgent()
+        run_daemon(agent)
+    import asyncio
+    conv = asyncio.run(agent.channels.get_or_create("wiring-test"))
+    assert conv.compactor is not None
+    from agent_core.compaction import CompactionRunner
+    assert isinstance(conv.compactor, CompactionRunner)
+    assert agent.channels.compactor_for("wiring-test") is conv.compactor

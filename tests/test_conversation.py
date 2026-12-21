@@ -224,3 +224,43 @@ def test_conversation_truncation_does_not_truncate_history_file(tmp_path):
     assert len(conv.messages) == 2
     # On-disk: all 5
     assert len(history_path.read_text().splitlines()) == 5
+
+
+def test_conversation_without_compactor_is_byte_identical_to_today():
+    conv = Conversation(history_depth=50)
+    conv.add_user("hi")
+    conv.add_assistant("yo")
+    conv.add_assistant_tool_calls([{"id": "1", "name": "t", "arguments": "{}"}])
+    conv.add_tool_result("1", "out")
+    assert conv.get_messages_for_api("SYS") == [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "yo"},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "1", "name": "t", "arguments": "{}"}]},
+        {"role": "tool", "tool_call_id": "1", "content": "out"},
+    ]
+
+
+def test_compactor_delegation_and_clear_symmetry(tmp_path):
+    class FakeCompactor:
+        def __init__(self):
+            self.assembled = 0
+            self.cleared = 0
+
+        def assemble(self, conv, system_prompt):
+            self.assembled += 1
+            return [{"role": "system", "content": system_prompt}] + list(conv._messages)
+
+        def clear_markers(self):
+            self.cleared += 1
+
+    fc = FakeCompactor()
+    conv = Conversation(history_depth=50, history_path=tmp_path / "history.jsonl",
+                        compactor=fc)
+    conv.add_user("x")
+    out = conv.get_messages_for_api("S")
+    assert fc.assembled == 1 and out[1]["content"] == "x"
+    conv.clear()
+    assert conv.history_path.read_text(encoding="utf-8") == ""
+    assert fc.cleared == 1  # spec §7: markers truncate alongside history

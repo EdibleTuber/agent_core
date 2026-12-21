@@ -36,7 +36,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS captures_fts
 """
 
 # Sentinel put on the writer queue to signal shutdown. `None` (per the spec's
-# writer-thread contract) -- a real queue item is always a 4-tuple.
+# writer-thread contract) -- a real queue item is always a 5-tuple
+# (ref, record, future, loop, kind in {"write", "confirm"}).
 _SHUTDOWN = None
 
 
@@ -65,6 +66,7 @@ class CaptureStore:
         # committed by the writer thread. Private: tests may inspect this
         # structurally, production callers must not.
         self._pending_writes: dict[str, asyncio.Future] = {}
+        self._pending_confirms: dict[str, asyncio.Future] = {}
         self._writer_queue: "queue.SimpleQueue | None" = None
         self._writer_thread: threading.Thread | None = None
         # A disk-backed store gets a dedicated writer thread with its own
@@ -108,43 +110,83 @@ class CaptureStore:
     # -- writer thread -----------------------------------------------------
 
     def _writer_loop(self) -> None:
-        conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            conn = sqlite3.connect(self._db_path)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception as exc:  # noqa: BLE001
+            # CP6 fix: startup failure used to vanish into the default
+            # threading excepthook while already-queued futures parked
+            # forever on `await future` in get(). Log it, and fail every
+            # queued write with the startup exception so every awaiting
+            # caller learns the truth. New writes are already refused by
+            # the is_alive() guard in write(); the thread returning makes
+            # that guard effective.
+            logger.exception(
+                "capture store writer thread failed to start; failing %d queued write(s)",
+                len(self._pending_writes),
+            )
+            for ref, fut in list(self._pending_writes.items()):
+                self._pending_writes.pop(ref, None)
+                try:
+                    fut.get_loop().call_soon_threadsafe(fut.set_exception, exc)
+                except RuntimeError:
+                    pass  # event loop already closed; the exception is at least logged
+            for ref, fut in list(self._pending_confirms.items()):
+                self._pending_confirms.pop(ref, None)
+                try:
+                    fut.get_loop().call_soon_threadsafe(fut.set_exception, exc)
+                except RuntimeError:
+                    pass
+            return
         try:
             while True:
                 item = self._writer_queue.get()
                 if item is _SHUTDOWN:
                     break
-                ref, record, future, loop = item
-                if self._pre_write_hook is not None:
-                    try:
-                        self._pre_write_hook()
-                    except Exception:
-                        logger.exception("capture store pre-write hook raised")
+                ref, record, future, loop, kind = item
                 try:
-                    self._insert_record(conn, ref, record)
-                except Exception as exc:  # noqa: BLE001 - forwarded to the write's future
-                    logger.exception("capture store write failed for ref=%s", ref)
-                    self._resolve_future(loop, future, exc)
-                else:
-                    self._resolve_future(loop, future, None)
+                    if kind == "confirm":
+                        try:
+                            row = conn.execute(
+                                "SELECT 1 FROM captures WHERE ref=?", (ref,)).fetchone()
+                        except Exception as exc:  # noqa: BLE001 - forwarded to the confirm's future
+                            logger.exception("capture store confirm failed for ref=%s", ref)
+                            self._resolve_future(loop, future, exc)
+                        else:
+                            self._resolve_future(loop, future, None, row is not None)
+                    else:
+                        if self._pre_write_hook is not None:
+                            try:
+                                self._pre_write_hook()
+                            except Exception:
+                                logger.exception("capture store pre-write hook raised")
+                        try:
+                            self._insert_record(conn, ref, record)
+                        except Exception as exc:  # noqa: BLE001 - forwarded to the write's future
+                            logger.exception("capture store write failed for ref=%s", ref)
+                            self._resolve_future(loop, future, exc)
+                        else:
+                            self._resolve_future(loop, future, None)
                 finally:
                     # After the future is set (or its resolution scheduled),
                     # never before -- a get() racing with completion must not
                     # see a stale pending-writes entry once the row (or the
                     # failure) is final.
                     self._pending_writes.pop(ref, None)
+                    if kind == "confirm":
+                        self._pending_confirms.pop(ref, None)
+
         finally:
             conn.close()
 
     @staticmethod
     def _resolve_future(loop: asyncio.AbstractEventLoop, future: "asyncio.Future",
-                         exc: Exception | None) -> None:
+                         exc: Exception | None, value: Any = None) -> None:
         try:
             if exc is None:
-                loop.call_soon_threadsafe(future.set_result, None)
+                loop.call_soon_threadsafe(future.set_result, value)
             else:
                 loop.call_soon_threadsafe(future.set_exception, exc)
         except RuntimeError:
@@ -159,32 +201,37 @@ class CaptureStore:
         addrs_text = " ".join(record.addrs)
         spill = len(record.body) > self._blob_threshold and self._root is not None
         stored_body = None if spill else record.body
-        cur = conn.execute(
-            "INSERT INTO captures (ref, ts, worker, tool, session_id, launch_ts, rows, summary, body, blob_ref, addrs)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (ref, time.time(), record.worker, record.tool, record.session_id,
-             record.launch_ts, record.rows, record.summary, stored_body, None, addrs_text),
-        )
-        seq = cur.lastrowid
-        blob_ref = None
-        if spill:
-            blobs = self._root / "blobs"
-            blobs.mkdir(exist_ok=True, mode=0o700)
-            blobs.chmod(0o700)
-            blob_path = blobs / f"{seq}.bin"
-            try:
+        blob_path = None
+        try:
+            cur = conn.execute(
+                "INSERT INTO captures (ref, ts, worker, tool, session_id, launch_ts, rows, summary, body, blob_ref, addrs)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (ref, time.time(), record.worker, record.tool, record.session_id,
+                 record.launch_ts, record.rows, record.summary, stored_body, None, addrs_text),
+            )
+            seq = cur.lastrowid
+            if spill:
+                blobs = self._root / "blobs"
+                blobs.mkdir(exist_ok=True, mode=0o700)
+                blobs.chmod(0o700)
+                blob_path = blobs / f"{seq}.bin"
                 blob_path.write_bytes(record.body.encode("utf-8"))
                 blob_path.chmod(0o600)
-            except OSError:
+                conn.execute("UPDATE captures SET blob_ref=? WHERE seq=?", (str(blob_path), seq))
+            # FTS always gets the full body so search works on spilled rows.
+            conn.execute(
+                "INSERT INTO captures_fts (rowid, body, addrs) VALUES (?,?,?)",
+                (seq, record.body, addrs_text),
+            )
+        except Exception:
+            # CP2 fix: a failure after the INSERT must not leave the implicit
+            # transaction open for the NEXT write's commit to persist a tombstone
+            # row. Roll back the transaction, and undo this attempt's filesystem
+            # side effect (a blob no rolled-back row can name) before re-raising.
+            if blob_path is not None:
                 blob_path.unlink(missing_ok=True)
-                raise
-            blob_ref = str(blob_path)
-            conn.execute("UPDATE captures SET blob_ref=? WHERE seq=?", (blob_ref, seq))
-        # FTS always gets the full body so search works on spilled rows.
-        conn.execute(
-            "INSERT INTO captures_fts (rowid, body, addrs) VALUES (?,?,?)",
-            (seq, record.body, addrs_text),
-        )
+            conn.rollback()
+            raise
         conn.commit()
 
     # -- public API ----------------------------------------------------------
@@ -205,7 +252,7 @@ class CaptureStore:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         self._pending_writes[ref] = future
-        self._writer_queue.put((ref, record, future, loop))
+        self._writer_queue.put((ref, record, future, loop, "write"))
         return ref
 
     async def get(self, ref: str) -> dict[str, Any] | None:
@@ -222,6 +269,26 @@ class CaptureStore:
         if d.get("body") is None and d.get("blob_ref"):
             d["body"] = Path(d["blob_ref"]).read_text(encoding="utf-8")
         return d
+
+    async def confirm(self, ref: str) -> bool:
+        """Confirm a written ref is committed. The confirmation read runs on the
+        writer thread (spec §3.4): no SELECT on the caller connection and no body/
+        blob read on the caller loop — the hazard the 1.11.0 writer thread exists to
+        prevent. Awaits an in-flight write for ref first (same chain semantics as
+        get())."""
+        pending = self._pending_writes.get(ref)
+        if pending is not None:
+            await pending
+        if self._writer_thread is None:
+            return self._conn.execute(
+                "SELECT 1 FROM captures WHERE ref=?", (ref,)).fetchone() is not None
+        if not self._writer_thread.is_alive():
+            raise RuntimeError("capture store writer thread is not running")
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        self._pending_confirms[ref] = future
+        self._writer_queue.put((ref, None, future, loop, "confirm"))
+        return await future
 
     def search(self, *, text: str = "", worker: str = "", field: str = "",
                contains: str = "", limit: int = 50) -> list[dict]:

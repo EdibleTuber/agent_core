@@ -112,6 +112,13 @@ class Agent:
         if not hasattr(self, "last_usage"):
             self.last_usage = {}
         self.last_usage[channel_id] = usage
+        channels = getattr(self, "channels", None)
+        if channels is not None:
+            # Compaction calibration (spec §3.1): real prompt_tokens recalibrate
+            # this channel's estimate multiplier.
+            compactor = getattr(channels, "compactor_for", lambda _cid: None)(channel_id)
+            if compactor is not None:
+                compactor.note_usage(usage.prompt_tokens)
 
     def setup(self) -> None:
         """Override to construct domain-specific resources. Framework managers
