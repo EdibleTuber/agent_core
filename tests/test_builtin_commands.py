@@ -13,6 +13,7 @@ Key deviations discovered:
 """
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -589,6 +590,33 @@ async def test_context_handles_missing_tool_executor(tmp_path):
     msgs = await _collect(Context().run("", _ctx(agent, channel_id="ch-1")))
     body = _body(msgs)
     assert "0 tools" in body
+
+
+async def test_context_reports_compaction_budget(tmp_path):
+    fake_report = {
+        "history_budget": 26644, "context_window_tokens": 32768,
+        "max_response_tokens": 4096, "reserve_estimate": 1000,
+        "safety_margin": 1024, "multiplier": 1.234,
+        "last_request_estimate": 3500, "confirmed_batches": 2,
+        "pending_batches": 0, "mode": "A (spill)",
+    }
+    fake_runner = SimpleNamespace(budget_report=lambda: fake_report)
+    agent = _context_agent(tmp_path, schemas=[])
+    agent.channels = SimpleNamespace(compactor_for=lambda cid: fake_runner)
+    msgs = await _collect(Context().run("", _ctx(agent, channel_id="ch-1")))
+    body = _body(msgs)
+    assert "Compaction budget: 26644 tokens" in body
+    assert "Next request estimate: 3500 tokens (multiplier 1.23)" in body
+    assert "Compaction state: 2 confirmed batches, 0 pending" in body
+    assert "mode A (spill)" in body
+
+
+async def test_context_reports_compaction_not_wired(tmp_path):
+    agent = _context_agent(tmp_path, schemas=[])
+    agent.channels = SimpleNamespace(compactor_for=lambda cid: None)
+    msgs = await _collect(Context().run("", _ctx(agent, channel_id="ch-1")))
+    body = _body(msgs)
+    assert "Compaction: not wired for this conversation" in body
 
 
 # ---------------------------------------------------------------------------
