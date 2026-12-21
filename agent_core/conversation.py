@@ -8,6 +8,7 @@ The in-memory window is bounded; the on-disk log grows unbounded.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,11 +26,24 @@ class Conversation:
         return list(self._messages)
 
     def _append_to_history_file(self, message: dict) -> None:
-        """Append a single message to the history JSONL file, if configured."""
+        """Append a single message to the history JSONL file, if configured.
+
+        Owner-only, mirroring the shipped contract in workers/audit.py: mode= AND
+        chmod (mode= cannot fix an already-existing dir that exist_ok=True accepts),
+        and os.open so a new file is never briefly group-writable between creation
+        and a chmod.
+        """
         if self.history_path is None:
             return
-        self.history_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.history_path.open("a", encoding="utf-8") as f:
+        self.history_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.history_path.parent.chmod(0o700)
+        fd = os.open(
+            self.history_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)  # repairs a file an older version left loose
             f.write(json.dumps(message, ensure_ascii=False) + "\n")
 
     def add_user(self, text: str) -> None:

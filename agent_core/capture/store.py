@@ -108,10 +108,30 @@ class CaptureStore:
     # -- writer thread -----------------------------------------------------
 
     def _writer_loop(self) -> None:
-        conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            conn = sqlite3.connect(self._db_path)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception as exc:  # noqa: BLE001
+            # CP6 fix: startup failure used to vanish into the default
+            # threading excepthook while already-queued futures parked
+            # forever on `await future` in get(). Log it, and fail every
+            # queued write with the startup exception so every awaiting
+            # caller learns the truth. New writes are already refused by
+            # the is_alive() guard in write(); the thread returning makes
+            # that guard effective.
+            logger.exception(
+                "capture store writer thread failed to start; failing %d queued write(s)",
+                len(self._pending_writes),
+            )
+            for ref, fut in list(self._pending_writes.items()):
+                self._pending_writes.pop(ref, None)
+                try:
+                    fut.get_loop().call_soon_threadsafe(fut.set_exception, exc)
+                except RuntimeError:
+                    pass  # event loop already closed; the exception is at least logged
+            return
         try:
             while True:
                 item = self._writer_queue.get()
@@ -159,32 +179,37 @@ class CaptureStore:
         addrs_text = " ".join(record.addrs)
         spill = len(record.body) > self._blob_threshold and self._root is not None
         stored_body = None if spill else record.body
-        cur = conn.execute(
-            "INSERT INTO captures (ref, ts, worker, tool, session_id, launch_ts, rows, summary, body, blob_ref, addrs)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (ref, time.time(), record.worker, record.tool, record.session_id,
-             record.launch_ts, record.rows, record.summary, stored_body, None, addrs_text),
-        )
-        seq = cur.lastrowid
-        blob_ref = None
-        if spill:
-            blobs = self._root / "blobs"
-            blobs.mkdir(exist_ok=True, mode=0o700)
-            blobs.chmod(0o700)
-            blob_path = blobs / f"{seq}.bin"
-            try:
+        blob_path = None
+        try:
+            cur = conn.execute(
+                "INSERT INTO captures (ref, ts, worker, tool, session_id, launch_ts, rows, summary, body, blob_ref, addrs)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (ref, time.time(), record.worker, record.tool, record.session_id,
+                 record.launch_ts, record.rows, record.summary, stored_body, None, addrs_text),
+            )
+            seq = cur.lastrowid
+            if spill:
+                blobs = self._root / "blobs"
+                blobs.mkdir(exist_ok=True, mode=0o700)
+                blobs.chmod(0o700)
+                blob_path = blobs / f"{seq}.bin"
                 blob_path.write_bytes(record.body.encode("utf-8"))
                 blob_path.chmod(0o600)
-            except OSError:
+                conn.execute("UPDATE captures SET blob_ref=? WHERE seq=?", (str(blob_path), seq))
+            # FTS always gets the full body so search works on spilled rows.
+            conn.execute(
+                "INSERT INTO captures_fts (rowid, body, addrs) VALUES (?,?,?)",
+                (seq, record.body, addrs_text),
+            )
+        except Exception:
+            # CP2 fix: a failure after the INSERT must not leave the implicit
+            # transaction open for the NEXT write's commit to persist a tombstone
+            # row. Roll back the transaction, and undo this attempt's filesystem
+            # side effect (a blob no rolled-back row can name) before re-raising.
+            if blob_path is not None:
                 blob_path.unlink(missing_ok=True)
-                raise
-            blob_ref = str(blob_path)
-            conn.execute("UPDATE captures SET blob_ref=? WHERE seq=?", (blob_ref, seq))
-        # FTS always gets the full body so search works on spilled rows.
-        conn.execute(
-            "INSERT INTO captures_fts (rowid, body, addrs) VALUES (?,?,?)",
-            (seq, record.body, addrs_text),
-        )
+            conn.rollback()
+            raise
         conn.commit()
 
     # -- public API ----------------------------------------------------------

@@ -536,8 +536,16 @@ class RiskAwareToolPool:
             # unconditionally and never stubs an error. (Approval blocks/denials
             # returned earlier and are intentionally not captured: no tool ran.)
             session_id = arguments.get("session_id") if isinstance(arguments, dict) else None
-            captured = await self._capture.maybe_substitute(worker, tool, result,
-                                                            substitute=capture, session_id=session_id)
+            try:
+                captured = await self._capture.maybe_substitute(worker, tool, result,
+                                                                substitute=capture, session_id=session_id)
+            except Exception as exc:  # noqa: BLE001
+                # CP7: the dispatch completed (side effects ran, audit entry made).
+                # A capture-store fault must never be reported to the model as a
+                # failed tool call — return the real result and log the capture loss.
+                logger.warning("capture failed for %s.%s after a completed dispatch: %s",
+                               worker, tool, exc)
+                captured = result
             return _ErrorResult(refusal) if refusal is not None else captured
         return _ErrorResult(refusal) if refusal is not None else result
 

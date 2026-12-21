@@ -90,3 +90,15 @@ def test_load_config_invalid_int_raises_with_field_name(monkeypatch):
     monkeypatch.setenv("PAL_HISTORY_DEPTH", "banana")
     with pytest.raises(ValueError, match="PAL_HISTORY_DEPTH"):
         load_config(BaseConfig, agent_name="pal")
+
+
+def test_load_config_negative_history_depth_raises(monkeypatch):
+    monkeypatch.setenv("PAL_HISTORY_DEPTH", "-1")
+    with pytest.raises(ValueError, match="HISTORY_DEPTH"):
+        load_config(BaseConfig, agent_name="pal")
+
+
+def test_load_config_zero_history_depth_loads(monkeypatch):
+    monkeypatch.setenv("PAL_HISTORY_DEPTH", "0")
+    cfg = load_config(BaseConfig, agent_name="pal")
+    assert cfg.history_depth == 0

@@ -108,6 +108,11 @@ def load_config(
                 f"invalid value for {env_name}: {raw!r} ({exc})",
             ) from exc
     cfg = config_cls(**kwargs)
+    if cfg.history_depth < 0:
+        raise ValueError(
+            f"invalid value for {prefix}HISTORY_DEPTH: "
+            f"history_depth must be >= 0 (got {cfg.history_depth})"
+        )
     if cfg.socket_path is None:
         cfg.socket_path = _default_socket_path(agent_name)
     return cfg

@@ -50,9 +50,23 @@ class ChannelStore:
                 return self._cache[channel_id]
 
             channel_dir = self._channels_dir / channel_id
-            channel_dir.mkdir(parents=True, exist_ok=True)
             history_path = channel_dir / "history.jsonl"
-
+            # Owner-only chain: pathlib's mkdir applies `mode` only to the final
+            # component, and exist_ok=True silently accepts pre-existing loose dirs
+            # (workers/audit.py rationale applies verbatim — see its lines 42-57).
+            channels_agent_dir = self._channels_dir          # vault/_channels/<agent>
+            channels_parent_dir = self._channels_dir.parent  # vault/_channels
+            channels_parent_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            channels_parent_dir.chmod(0o700)
+            channels_agent_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            channels_agent_dir.chmod(0o700)
+            channel_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            channel_dir.chmod(0o700)
+            if history_path.exists() and history_path.stat().st_mode & 0o077:
+                try:
+                    history_path.chmod(0o600)
+                except OSError as exc:
+                    logger.warning("could not tighten permissions on %s: %s", history_path, exc)
             conv = Conversation(
                 history_depth=self._history_depth,
                 history_path=history_path,
