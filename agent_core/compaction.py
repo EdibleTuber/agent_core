@@ -61,6 +61,7 @@ class Estimator:
     def __init__(self) -> None:
         self.multiplier = 1.0
         self.last_request_estimate: int | None = None
+        self._served_multiplier = 1.0
 
     def estimate(self, messages: list[dict]) -> int:
         return int(estimate_messages(messages) * self.multiplier)
@@ -70,12 +71,15 @@ class Estimator:
 
     def note_served(self, estimate: int) -> None:
         self.last_request_estimate = estimate
+        self._served_multiplier = self.multiplier
 
     def note_usage(self, prompt_tokens: int) -> None:
         served = self.last_request_estimate
         if prompt_tokens <= 0 or not served:
             return
-        ratio = prompt_tokens / served
+        # `served` already includes the multiplier in force when it was made, so
+        # scale that one; the bare ratio would reset a correct multiplier to 1.0.
+        ratio = self._served_multiplier * prompt_tokens / served
         self.multiplier = max(MULTIPLIER_CLAMP[0], min(MULTIPLIER_CLAMP[1], ratio))
         logger.debug("compaction calibration channel multiplier -> %.3f", self.multiplier)
 

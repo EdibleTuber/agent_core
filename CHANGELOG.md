@@ -4,6 +4,7 @@
 
 ### Fixed
 - `CaptureStore` refuses a write or confirm that arrives after its writer thread has failed to start or been told to shut down. Previously a request landing before the thread exited was accepted and never answered, so `get()` or `confirm()` waited forever.
+- The context size estimate keeps its calibration between requests. Each correction was computed against an already corrected estimate, so a steady real ratio alternated between the right multiplier and 1.0, and every other request was budgeted uncorrected.
 - The writer startup-failure tests no longer depend on whether the thread or the first request runs first.
 
 ## [1.14.0] - 2026-12-21
