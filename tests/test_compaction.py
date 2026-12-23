@@ -45,6 +45,28 @@ def test_estimator_calibration():
     assert est.estimate([_msg("user", "x" * 4000)]) == 2 * raw
 
 
+def test_estimator_calibration_holds_across_requests():
+    """The served estimate already includes the multiplier, so a steady real
+    ratio must keep the same multiplier rather than resetting it to 1.0."""
+    est = Estimator()
+    messages = [_msg("user", "x" * 40_000)]
+    true_tokens = int(est.estimate(messages) * 1.5)
+    seen = []
+    for _ in range(6):
+        est.note_served(est.estimate(messages))
+        est.note_usage(true_tokens)
+        seen.append(est.multiplier)
+    assert seen == pytest.approx([1.5] * 6, abs=0.001)
+
+
+def test_estimator_repeated_usage_for_one_request_is_idempotent():
+    est = Estimator()
+    est.note_served(1000)
+    est.note_usage(1500)
+    est.note_usage(1500)
+    assert est.multiplier == 1.5
+
+
 def test_estimator_calibration_clamped():
     est = Estimator()
     est.note_served(1000)
@@ -399,3 +421,16 @@ def test_calibration_wires_through_note_usage(tmp_path):
     before = r._estimator.multiplier
     r.note_usage(2 * r._estimator.last_request_estimate)
     assert r._estimator.multiplier == 2 * before  # per-channel multiplier applied
+
+
+def test_calibration_holds_across_assembled_requests(tmp_path):
+    r = _runner(tmp_path, store=FakeStore(), window=32_768)
+    conv = _conv(_u("x" * 40_000), _a("yo"))
+    r.assemble(conv, "SYS")
+    true_tokens = int(r._estimator.last_request_estimate * 1.5)
+    seen = []
+    for _ in range(4):
+        r.assemble(conv, "SYS")
+        r.note_usage(true_tokens)
+        seen.append(r._estimator.multiplier)
+    assert seen == pytest.approx([1.5] * 4, abs=0.001)
