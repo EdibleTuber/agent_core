@@ -144,3 +144,7 @@ Each agent ships its own launcher that calls `run_repl(config.socket_path, rende
 pip install -e ".[dev]"
 pytest
 ```
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
