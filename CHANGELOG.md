@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `CaptureStore` refuses a write or confirm that arrives after its writer thread has failed to start or been told to shut down. Previously a request landing before the thread exited was accepted and never answered, so `get()` or `confirm()` waited forever.
+- The writer startup-failure tests no longer depend on whether the thread or the first request runs first.
+
 ## [1.14.0] - 2026-12-21
 
 Token-budgeted context compaction (spec:

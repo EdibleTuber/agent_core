@@ -69,6 +69,12 @@ class CaptureStore:
         self._pending_confirms: dict[str, asyncio.Future] = {}
         self._writer_queue: "queue.SimpleQueue | None" = None
         self._writer_thread: threading.Thread | None = None
+        # Guards _writer_accepting together with adding to the queue, so a
+        # request is either queued while something will still answer it, or
+        # refused. Thread liveness alone cannot say that: the thread outlives
+        # its last look at the queue.
+        self._writer_lock = threading.Lock()
+        self._writer_accepting = False
         # A disk-backed store gets a dedicated writer thread with its own
         # sqlite3.Connection (opened on that thread -- sqlite connections are
         # thread-affine). An in-memory store cannot: a :memory: database
@@ -81,6 +87,7 @@ class CaptureStore:
 
     def _start_writer_thread(self) -> None:
         self._writer_queue = queue.SimpleQueue()
+        self._writer_accepting = True
         self._writer_thread = threading.Thread(
             target=self._writer_loop, name="capture-store-writer", daemon=True,
         )
@@ -118,27 +125,24 @@ class CaptureStore:
         except Exception as exc:  # noqa: BLE001
             # CP6 fix: startup failure used to vanish into the default
             # threading excepthook while already-queued futures parked
-            # forever on `await future` in get(). Log it, and fail every
-            # queued write with the startup exception so every awaiting
-            # caller learns the truth. New writes are already refused by
-            # the is_alive() guard in write(); the thread returning makes
-            # that guard effective.
+            # forever on `await future` in get(). Refuse new requests, then
+            # log it and fail every queued one with the startup exception so
+            # every awaiting caller learns the truth.
+            with self._writer_lock:
+                self._writer_accepting = False
+                writes = list(self._pending_writes.values())
+                confirms = list(self._pending_confirms.values())
+                self._pending_writes.clear()
+                self._pending_confirms.clear()
             logger.exception(
                 "capture store writer thread failed to start; failing %d queued write(s)",
-                len(self._pending_writes),
+                len(writes),
             )
-            for ref, fut in list(self._pending_writes.items()):
-                self._pending_writes.pop(ref, None)
+            for fut in writes + confirms:
                 try:
                     fut.get_loop().call_soon_threadsafe(fut.set_exception, exc)
                 except RuntimeError:
                     pass  # event loop already closed; the exception is at least logged
-            for ref, fut in list(self._pending_confirms.items()):
-                self._pending_confirms.pop(ref, None)
-                try:
-                    fut.get_loop().call_soon_threadsafe(fut.set_exception, exc)
-                except RuntimeError:
-                    pass
             return
         try:
             while True:
@@ -234,6 +238,18 @@ class CaptureStore:
             raise
         conn.commit()
 
+    def _enqueue(self, ref: str, record: CaptureRecord | None, kind: str) -> asyncio.Future:
+        """Queue a request for the writer thread, or raise if it will not be answered."""
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        pending = self._pending_confirms if kind == "confirm" else self._pending_writes
+        with self._writer_lock:
+            if not self._writer_accepting or not self._writer_thread.is_alive():
+                raise RuntimeError("capture store writer thread is not running")
+            pending[ref] = future
+            self._writer_queue.put((ref, record, future, loop, kind))
+        return future
+
     # -- public API ----------------------------------------------------------
 
     async def write(self, record: CaptureRecord) -> str:
@@ -247,12 +263,7 @@ class CaptureStore:
             # needed since nothing else will race this ref.
             self._insert_record(self._conn, ref, record)
             return ref
-        if not self._writer_thread.is_alive():
-            raise RuntimeError("capture store writer thread is not running")
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        self._pending_writes[ref] = future
-        self._writer_queue.put((ref, record, future, loop, "write"))
+        self._enqueue(ref, record, "write")
         return ref
 
     async def get(self, ref: str) -> dict[str, Any] | None:
@@ -282,13 +293,7 @@ class CaptureStore:
         if self._writer_thread is None:
             return self._conn.execute(
                 "SELECT 1 FROM captures WHERE ref=?", (ref,)).fetchone() is not None
-        if not self._writer_thread.is_alive():
-            raise RuntimeError("capture store writer thread is not running")
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        self._pending_confirms[ref] = future
-        self._writer_queue.put((ref, None, future, loop, "confirm"))
-        return await future
+        return await self._enqueue(ref, None, "confirm")
 
     def search(self, *, text: str = "", worker: str = "", field: str = "",
                contains: str = "", limit: int = 50) -> list[dict]:
@@ -325,7 +330,9 @@ class CaptureStore:
 
     def close(self) -> None:
         if self._writer_thread is not None:
-            self._writer_queue.put(_SHUTDOWN)
+            with self._writer_lock:
+                self._writer_accepting = False
+                self._writer_queue.put(_SHUTDOWN)
             self._writer_thread.join(timeout=5.0)
             if self._writer_thread.is_alive():
                 logger.warning(
