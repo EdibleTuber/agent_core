@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.14.1] - 2026-12-22
 
 ### Fixed
 - `CaptureStore` refuses a write or confirm that arrives after its writer thread has failed to start or been told to shut down. Previously a request landing before the thread exited was accepted and never answered, so `get()` or `confirm()` waited forever.
