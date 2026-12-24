@@ -2,11 +2,15 @@
 """Reasoning model control -- per-request toggle and response extraction.
 
 Maps model names to families and dispatches reasoning control per family.
-Today: Gemma family uses chat_template_kwargs.enable_thinking.
+Gemma and Qwen3 both take chat_template_kwargs.enable_thinking. They differ in
+"auto", the mode when nobody has set one: Gemma is told not to think, Qwen3 is
+left at its template's own default, which is to think.
 """
 from __future__ import annotations
 
 from typing import Literal, Protocol
+
+Mode = Literal["on", "off", "auto"]
 
 
 class _ConversationLike(Protocol):
@@ -19,6 +23,7 @@ class _ConversationLike(Protocol):
     overrides: dict
 
 
+#: Lowercase name prefixes; model names are matched in any case.
 _MODEL_FAMILIES: dict[str, str] = {
     "gemma-4": "gemma",
     "gemma-3": "gemma",
@@ -27,13 +32,14 @@ _MODEL_FAMILIES: dict[str, str] = {
 
 
 def _identify_family(model: str) -> str | None:
+    name = model.lower()
     for prefix, family in _MODEL_FAMILIES.items():
-        if model.startswith(prefix):
+        if name.startswith(prefix):
             return family
     return None
 
 
-def shape_request(body: dict, model: str, mode: Literal["on", "off"]) -> dict:
+def shape_request(body: dict, model: str, mode: Mode) -> dict:
     body = dict(body)
     if "chat_template_kwargs" in body:
         body["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
@@ -41,7 +47,8 @@ def shape_request(body: dict, model: str, mode: Literal["on", "off"]) -> dict:
         case "gemma":
             body.setdefault("chat_template_kwargs", {})["enable_thinking"] = (mode == "on")
         case "qwen3":
-            pass
+            if mode != "auto":
+                body.setdefault("chat_template_kwargs", {})["enable_thinking"] = (mode == "on")
         case None:
             pass
     return body
@@ -52,10 +59,11 @@ def extract_reasoning(response: dict) -> str | None:
     return msg.get("reasoning_content") or None
 
 
-def decide_mode(conversation: _ConversationLike) -> Literal["on", "off"]:
+def decide_mode(conversation: _ConversationLike) -> Mode:
+    """The channel's /think setting, or "auto" when it has none."""
     overrides = getattr(conversation, "overrides", None)
     if isinstance(overrides, dict):
         override = overrides.get("reasoning")
         if override in ("on", "off"):
             return override
-    return "off"
+    return "auto"

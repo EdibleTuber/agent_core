@@ -223,6 +223,20 @@ def test_summarizer_pretrim_and_max_tokens():
     assert len(prompt) <= 120 + 16_384                      # total cap + prompt header
 
 
+def test_summarizer_turns_thinking_off():
+    """Thinking counts against max_tokens; left on, Qwen3 spent all 400 on it
+    and the summary came back empty."""
+    seen = {}
+
+    class _Inference:
+        async def complete(self, messages, **kw):
+            seen.update(kw)
+            return FakeCompletion("A SUMMARY")
+
+    assert asyncio.run(InferenceSummarizer(_Inference(), 400).summarize([_u("a")])) == "A SUMMARY"
+    assert seen["reasoning"] == "off"
+
+
 def test_summarizer_any_failure_returns_none():
     inf = FakeInference(boom=True)
     assert asyncio.run(InferenceSummarizer(inf, 400).summarize([_u("a")])) is None

@@ -229,7 +229,7 @@ class InferenceClient:
         messages: list[dict],
         tools: list[dict] | None = None,
         model: str | None = None,
-        reasoning: Literal["on", "off"] | None = None,
+        reasoning: Literal["on", "off", "auto"] | None = None,
         max_tokens: int | None = None,
     ) -> CompletionResult:
         """Send a non-streaming completion request.
@@ -287,7 +287,7 @@ class InferenceClient:
         messages: list[dict],
         tools: list[dict] | None = None,
         model: str | None = None,
-        reasoning: Literal["on", "off"] | None = None,
+        reasoning: Literal["on", "off", "auto"] | None = None,
         max_tokens: int | None = None,
     ) -> AsyncGenerator[str | list[ToolCall] | StreamEnd, None]:
         """Send a streaming completion request.

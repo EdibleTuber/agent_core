@@ -497,7 +497,7 @@ class Think(Command):
 
         elif mode == "auto":
             conv.overrides.pop("reasoning", None)
-            yield ResponseMessage(text="Reasoning: auto (off by default)", command="think")
+            yield ResponseMessage(text="Reasoning: auto (Qwen3 thinks, Gemma does not)", command="think")
 
         elif mode in ("show", "hide"):
             # show/hide is CLI display preference only; Discord rendering not yet supported

@@ -329,6 +329,7 @@ class InferenceSummarizer(Summarizer):
             result = await self._inference.complete(
                 messages=[{"role": "user",
                            "content": _SUMMARY_PROMPT + self._serialize(messages)}],
+                reasoning="off",  # thinking counts against max_tokens
                 max_tokens=self._max_tokens,
             )
             text = (getattr(result, "content", None) or "").strip()
