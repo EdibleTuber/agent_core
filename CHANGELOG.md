@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `/think on` and `/think off` now reach Qwen3 models. Names were matched in lowercase only, so `Qwen3.6-...` matched no family, and the Qwen3 branch sent nothing. Calls that pass `reasoning="off"` now turn Qwen3's thinking off too.
+- The compaction summarizer asks for no thinking. On Qwen3.6 a real session's summary came back empty, because thinking used up the 400 token limit, and the turns were dropped without one.
+
+### Changed
+- `decide_mode` returns `"auto"` instead of `"off"` when the channel has no `/think` setting. For Gemma, `"auto"` still turns thinking off. For Qwen3 it sends nothing, so the model keeps thinking and agents keep streaming, as before.
+
 ## [1.14.1] - 2026-12-22
 
 ### Fixed

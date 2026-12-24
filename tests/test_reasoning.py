@@ -2,6 +2,8 @@
 """Tests for the reasoning module."""
 from dataclasses import dataclass, field
 
+import pytest
+
 from agent_core.reasoning import shape_request, extract_reasoning, decide_mode, _identify_family
 
 
@@ -58,11 +60,42 @@ def test_shape_request_unknown_model_noop():
     assert result == original
 
 
-def test_shape_request_qwen3_noop_for_now():
-    body = {"model": "qwen3-35b", "messages": []}
-    original = dict(body)
-    result = shape_request(body, "qwen3-35b-a3b-q4_k_m", "on")
-    assert result == original
+@pytest.mark.parametrize("model", [
+    "qwen3-35b-a3b-q4_k_m",
+    "Qwen3.6-35B-A3B-UD-IQ4_NL_XL",
+    "Qwen3.8-27B-UD-Q6_K",
+])
+def test_identify_family_qwen3_in_any_case(model):
+    assert _identify_family(model) == "qwen3"
+
+
+def test_identify_family_gemma_in_any_case():
+    assert _identify_family("Gemma-4-26B-A4B-it-Q4_K_M") == "gemma"
+
+
+@pytest.mark.parametrize("mode, thinking", [("on", True), ("off", False)])
+def test_shape_request_qwen3_sends_an_explicit_mode(mode, thinking):
+    body = {"model": "Qwen3.6-35B", "messages": []}
+    result = shape_request(body, "Qwen3.6-35B-A3B-UD-IQ4_NL_XL", mode)
+    assert result["chat_template_kwargs"] == {"enable_thinking": thinking}
+    assert "chat_template_kwargs" not in body
+
+
+def test_shape_request_auto_leaves_qwen3_at_its_own_default():
+    """Qwen3 thinks unless told not to; auto sends nothing."""
+    body = {"model": "Qwen3.6-35B", "messages": []}
+    assert shape_request(body, "Qwen3.6-35B-A3B-UD-IQ4_NL_XL", "auto") == body
+
+
+def test_shape_request_auto_keeps_gemma_off():
+    body = {"model": "gemma-4-26b", "messages": []}
+    result = shape_request(body, "gemma-4-26b-a4b-it-q4_k_m", "auto")
+    assert result["chat_template_kwargs"]["enable_thinking"] is False
+
+
+def test_shape_request_auto_unknown_model_noop():
+    body = {"model": "llama-3.1-8b", "messages": []}
+    assert shape_request(body, "llama-3.1-8b", "auto") == body
 
 
 def test_extract_reasoning_present():
@@ -112,7 +145,7 @@ def test_decide_mode_override_off():
 
 def test_decide_mode_no_override():
     conv = _StubConversation()
-    assert decide_mode(conv) == "off"
+    assert decide_mode(conv) == "auto"
 
 
 def test_shape_request_does_not_mutate_input():
@@ -122,17 +155,17 @@ def test_shape_request_does_not_mutate_input():
 
 
 def test_decide_mode_ignores_unknown_override_values():
-    """auto, garbage, None, etc. fall through to the default of off."""
+    """auto, garbage, None, etc. fall through to the default of auto."""
     conv = _StubConversation(overrides={"reasoning": "auto"})
-    assert decide_mode(conv) == "off"
+    assert decide_mode(conv) == "auto"
     conv = _StubConversation(overrides={"reasoning": "garbage"})
-    assert decide_mode(conv) == "off"
+    assert decide_mode(conv) == "auto"
     conv = _StubConversation(overrides={"reasoning": None})
-    assert decide_mode(conv) == "off"
+    assert decide_mode(conv) == "auto"
 
 
 def test_decide_mode_works_with_objects_without_overrides():
-    """Defensive: an object without an overrides attribute returns off, no raise."""
+    """Defensive: an object without an overrides attribute returns auto, no raise."""
     class _NoOverrides:
         pass
-    assert decide_mode(_NoOverrides()) == "off"
+    assert decide_mode(_NoOverrides()) == "auto"
