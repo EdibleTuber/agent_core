@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.14.2] - 2026-12-26
 
 ### Fixed
 - `/think on` and `/think off` now reach Qwen3 models. Names were matched in lowercase only, so `Qwen3.6-...` matched no family, and the Qwen3 branch sent nothing. Calls that pass `reasoning="off"` now turn Qwen3's thinking off too.
