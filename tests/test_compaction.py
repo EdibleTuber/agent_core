@@ -1,5 +1,6 @@
 """Compaction unit tests — spec §3-§8. All model behavior is faked."""
 import asyncio
+import json
 import stat
 from types import SimpleNamespace
 
@@ -448,3 +449,77 @@ def test_calibration_holds_across_assembled_requests(tmp_path):
         r.note_usage(true_tokens)
         seen.append(r._estimator.multiplier)
     assert seen == pytest.approx([1.5] * 4, abs=0.001)
+
+
+# -- the message-count cap does not apply when a compactor is wired --------
+SESSION_ID = "ca0f57d2-session"
+
+
+def _long_tool_turn(conv, rounds=25, size=10):
+    """A question answered after many tool calls. Only the user message and the
+    closing answer are valid window starts."""
+    conv.add_user("open /dumps/flash.bin")
+    conv.add_assistant(f"loaded, session {SESSION_ID}")
+    conv.add_user("what kernel is it?")
+    for i in range(rounds):
+        conv.add_assistant_tool_calls([{
+            "id": f"c{i}", "type": "function",
+            "function": {"name": "grep", "arguments": "{}"}}])
+        conv.add_tool_result(f"c{i}", "x" * size)
+    conv.add_assistant("3.10.14")
+
+
+def test_long_tool_turn_keeps_earlier_context_for_the_next_question(tmp_path):
+    """Regression: a 56 message PARE session at depth 50 reached the model as
+    the last answer plus the new question, at a tenth of the token window."""
+    conv = _conv(depth=50)
+    conv.compactor = _runner(tmp_path, window=118_784)
+    _long_tool_turn(conv)
+    conv.add_user("what runs at boot?")
+    sent = json.dumps(conv.get_messages_for_api("sys"))
+    assert "/dumps/flash.bin" in sent
+    assert SESSION_ID in sent
+    assert len(conv.messages) == 55
+
+
+def test_without_a_compactor_the_message_cap_still_applies():
+    conv = _conv(depth=50)
+    _long_tool_turn(conv)
+    conv.add_user("what runs at boot?")
+    assert len(conv.messages) <= 50
+
+
+def test_token_budget_still_bounds_a_window_past_the_message_cap(tmp_path):
+    conv = _conv(depth=4)
+    runner = _runner(tmp_path, window=8_000)
+    conv.compactor = runner
+    for _ in range(12):
+        _long_tool_turn(conv, rounds=6, size=800)
+        conv.get_messages_for_api("sys")
+    conv.add_user("last question")
+    sent = conv.get_messages_for_api("sys")
+    assert len(conv.messages) > 4
+    assert estimate_messages(sent) <= runner.history_budget
+    assert sent[-1]["content"] == "last question"
+    assert runner.budget_report()["confirmed_batches"] > 0
+
+
+def test_replay_past_the_message_cap_is_bounded_by_tokens(tmp_path):
+    from agent_core.channels import ChannelStore
+
+    def store(window):
+        return ChannelStore(
+            vault_path=tmp_path, agent_name="t", history_depth=4,
+            compaction_factory=lambda cid, d: _runner(d, window=window))
+
+    async def fill():
+        conv = await store(118_784).get_or_create("c1")
+        for _ in range(12):
+            _long_tool_turn(conv, rounds=6, size=800)
+
+    asyncio.run(fill())
+    roomy = asyncio.run(store(118_784).get_or_create("c1"))
+    assert len(roomy.messages) == 12 * 16
+    tight = asyncio.run(store(8_000).get_or_create("c1"))
+    assert 4 < len(tight.messages) < 12 * 16
+    assert estimate_messages(tight.messages) <= tight.compactor.history_budget

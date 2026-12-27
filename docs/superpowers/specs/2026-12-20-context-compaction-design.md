@@ -136,6 +136,9 @@ Precedence: budget always wins over depth — the window may hold FEWER than `hi
 messages after compaction; depth never buys retention past budget. Existing depth semantics
 (CA5 floor-not-ceiling fallback; CA6 validation landed) otherwise untouched.
 
+Amended 2026-12-27 (1.14.3): with a compactor wired, `history_depth` no longer truncates the
+window. The token budget is the only bound. Depth still applies when `compactor` is None.
+
 ## 6. Eviction modes and the degradation ladder
 
 - **A — spill + notice (primary).** Store bound. One capture record per evicted turn,

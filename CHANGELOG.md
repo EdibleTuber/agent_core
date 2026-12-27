@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.14.3] - 2026-12-27
+
+### Fixed
+- `history_depth` no longer cuts the conversation when compaction is wired. The cap counts messages, so one question answered with many tool calls pushed out everything before it, without a notice to the model and well under the token budget. In a real PARE session the next question was sent with only the previous answer for context. The token budget now bounds the window, during a session and on replay. A `Conversation` without a compactor keeps the message cap.
+
 ## [1.14.2] - 2026-12-26
 
 ### Fixed
