@@ -30,7 +30,7 @@ class BaseConfig:
     inference_url: str = "http://127.0.0.1:11434"
     model: str = "Qwen3.5-35B-A3B-Q4_K_M"
     socket_path: Path | None = None
-    history_depth: int = 50
+    history_depth: int = 50  # messages; only applies when no compactor is wired
     context_window_tokens: int = 32768
     context_safety_margin_tokens: int = 1024
     vault_path: Path = field(default_factory=lambda: Path.home() / "vault")

@@ -1,6 +1,8 @@
 """In-memory conversation history with optional JSONL persistence.
 
-Maintains a rolling in-memory window of messages, truncated to `history_depth`.
+Maintains a rolling in-memory window of messages. With a compactor wired, the
+window is bounded by tokens (agent_core.compaction). Without one it is truncated
+to `history_depth` messages.
 When `history_path` is set, every message is also appended to a JSONL file on
 disk, enabling replay across daemon restarts (see agent_core.channels.ChannelStore).
 The in-memory window is bounded; the on-disk log grows unbounded.
@@ -119,6 +121,11 @@ class Conversation:
         return True
 
     def _truncate(self) -> None:
+        if self.compactor is not None:
+            # The token budget bounds the window, in assemble() and on replay.
+            # A message count would evict without a notice or a marker, and one
+            # tool-heavy turn is enough to push out everything before it.
+            return
         if len(self._messages) <= self.history_depth:
             return
         # Start the window at the most recent non-orphan boundary. Prefer the
