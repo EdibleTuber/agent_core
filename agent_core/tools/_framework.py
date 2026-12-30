@@ -86,8 +86,10 @@ class SearchVault(Tool):
 
     name = "search_vault"
     description = (
-        "Semantic search over the vault, optionally filtered by `tags`. Returns JSON: "
-        "{status, query, count, results: [{path, name, summary, score}]}. "
+        "Search the vault by meaning and exact words, optionally filtered by `tags`. Returns JSON: "
+        "{status, query, count, results: [{path, name, summary, score}]}, best "
+        "first. A result may also have the matching `passage`, its `heading`, and "
+        "its `lines` [first, last] in the file; one file can match more than once. "
         "Use the `path` field directly for cat/edit/grep. "
         "Pass `doc_id` instead of `query` to fetch a known document directly "
         "(skips search, returns its full content)."
@@ -159,12 +161,19 @@ class SearchVault(Tool):
                 name = getattr(r, "name", None) or id_val
                 summary = getattr(r, "summary", "")
                 score = getattr(r, "score", 0.0)
-            structured.append({
+            entry = {
                 "path": f"{id_val}.md" if id_val else "",
                 "name": name,
                 "summary": _truncate(summary, 200),
                 "score": round(float(score), 3),
-            })
+            }
+            # Older retrieval servers match whole documents and send no passage.
+            # The text is passed on as it is: its line breaks matter in code.
+            if isinstance(r, dict) and r.get("passage"):
+                entry["passage"] = r["passage"]
+                entry["heading"] = r.get("heading", "")
+                entry["lines"] = r.get("lines")
+            structured.append(entry)
         return json.dumps({
             "status": "ok",
             "query": query,
