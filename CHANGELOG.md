@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.15.1] - 2026-12-30
+
+### Fixed
+- `DaemonConnection.is_connected` turns false when the daemon goes away. A client that kept its connection, such as the Discord bot, failed on its first request after a daemon restart.
+
 ## [1.15.0] - 2026-12-30
 
 ### Added
