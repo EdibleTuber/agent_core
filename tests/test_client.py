@@ -311,3 +311,29 @@ async def test_concurrent_receivers_serialized_by_lock(tmp_path):
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.parametrize("unread", [False, True], ids=["idle", "unread_message"])
+async def test_is_connected_false_after_the_daemon_goes_away(tmp_path, unread):
+    """Callers that keep a connection must see that it needs replacing."""
+    hang_up = asyncio.Event()
+
+    async def fake_server(reader, writer):
+        await hang_up.wait()
+        if unread:
+            writer.write(encode_message(ResponseMessage(text="late")))
+        writer.close()
+
+    socket_path = tmp_path / "restart.sock"
+    server = await asyncio.start_unix_server(fake_server, path=str(socket_path))
+    conn = DaemonConnection(socket_path)
+    try:
+        await conn.connect()
+        assert conn.is_connected is True
+        hang_up.set()
+        async with asyncio.timeout(5):
+            while conn.is_connected:
+                await asyncio.sleep(0.01)
+    finally:
+        await conn.close()
+        server.close()

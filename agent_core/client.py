@@ -16,6 +16,20 @@ from agent_core.protocol import (
 )
 
 
+class _Reader(asyncio.StreamReader):
+    """A StreamReader that remembers the peer hung up.
+
+    at_eof() stays False while unread bytes are buffered, so it cannot answer
+    "is the daemon still there?" on its own.
+    """
+
+    peer_closed = False
+
+    def feed_eof(self) -> None:
+        self.peer_closed = True
+        super().feed_eof()
+
+
 class DaemonConnection:
     """Async unix-socket connection to an agent_core daemon.
 
@@ -36,17 +50,31 @@ class DaemonConnection:
 
     async def connect(self) -> None:
         """Open the unix socket connection. Fresh read-lock per connection."""
-        self.reader, self.writer = await asyncio.open_unix_connection(
-            path=str(self.socket_path), limit=STREAM_BUFFER_LIMIT,
+        # asyncio.open_unix_connection, but with a reader that tracks EOF.
+        loop = asyncio.get_running_loop()
+        reader = _Reader(limit=STREAM_BUFFER_LIMIT, loop=loop)
+        protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
+        transport, _ = await loop.create_unix_connection(
+            lambda: protocol, str(self.socket_path),
         )
+        self.reader = reader
+        self.writer = asyncio.StreamWriter(transport, protocol, reader, loop)
         # Fresh lock on each connect() so reconnect after close() never inherits
         # a held lock from a cancelled-mid-flight helper coroutine.
         self._read_lock = asyncio.Lock()
 
     @property
     def is_connected(self) -> bool:
-        """True if the writer is open and not closing."""
-        return self.writer is not None and not self.writer.is_closing()
+        """True if the connection can still carry a new request.
+
+        When the daemon restarts, only our read side hears about it: the writer
+        looks open until something is written to it.
+        """
+        return (
+            self.writer is not None
+            and not self.writer.is_closing()
+            and not getattr(self.reader, "peer_closed", False)
+        )
 
     async def send(self, msg: object) -> None:
         """Send one message (NDJSON-encoded) to the daemon."""
