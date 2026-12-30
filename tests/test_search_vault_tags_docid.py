@@ -82,3 +82,21 @@ async def test_search_vault_no_query_or_doc_id_is_error():
     ctx = _FakeCtx()
     out = json.loads(await SearchVault().run({}, ctx))
     assert out["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_search_vault_returns_the_whole_matching_passage():
+    ctx = _FakeCtx()
+    code = "```js\n" + "Java.perform(() => {});\n" * 40 + "```"
+
+    async def search(query, limit=5, tags=None):
+        return [
+            {"id": "a", "name": "a", "summary": "s", "score": 0.9,
+             "passage": code, "heading": "Usage > Hooks", "lines": [12, 53]},
+            {"id": "b", "name": "b", "summary": "s", "score": 0.8},
+        ]
+
+    ctx.agent.retrieval.search = search
+    first, second = json.loads(await SearchVault().run({"query": "x"}, ctx))["results"]
+    assert (first["passage"], first["heading"], first["lines"]) == (code, "Usage > Hooks", [12, 53])
+    assert set(second) == {"path", "name", "summary", "score"}

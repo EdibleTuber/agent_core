@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.15.0] - 2026-12-30
+
+### Added
+- `search_vault` returns the matching `passage`, its `heading` and its `lines` when the retrieval server sends them. Results from an older server look the same as before.
+
 ## [1.14.3] - 2026-12-27
 
 ### Fixed
