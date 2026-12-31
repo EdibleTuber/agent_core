@@ -4,7 +4,7 @@ Performs:
   1. Streamed download with byte cap (rejects oversized responses mid-stream)
   2. Content-Type validation (only text/html, text/plain, application/xhtml+xml)
   3. Content-Length header check where available
-  4. trafilatura extraction (strips nav/footer/ads, keeps article body)
+  4. trafilatura extraction (strips nav/footer/ads, keeps article body and code samples)
   5. SHA-256 hashing for provenance
   6. Private IP / reserved address blocklist (SSRF defense-in-depth)
 """
@@ -20,6 +20,12 @@ import trafilatura
 
 
 _TITLE_RE = re.compile(r"<title[^>]*>([^<]+)</title>", re.IGNORECASE)
+
+# React's call that moves a streamed block into its place: $RC("B:3","S:3").
+_STREAMED_RE = re.compile(r"""\$RC\(["']([^"']+)["'],\s*["']([^"']+)["']""")
+
+# A list item with the opening fence of its sample at the end of the line.
+_FENCE_IN_ITEM_RE = re.compile(r"^(\s*(?:[-*]|\d+\.) .*?\S) (```\w*)$", re.MULTILINE)
 
 
 class FetchError(Exception):
@@ -101,6 +107,57 @@ class FetchResult:
     byte_size: int
 
 
+def extract_markdown(html: str) -> str:
+    """The main content of a page as markdown, with its code samples.
+
+    trafilatura loses the samples of several common site builders. Each step
+    below takes away one reason, without touching the rest of the page.
+    """
+    tree = trafilatura.load_html(html)
+    if tree is None:
+        return ""
+    _place_streamed_blocks(tree, html)
+    # It drops every <figure> as an image. Jekyll puts code samples in them.
+    for figure in list(tree.iter("figure")):
+        if figure.find(".//pre") is not None:
+            figure.drop_tag()
+    # It takes a sample with a link on every line, as MkDocs numbers them, for a
+    # list of links.
+    for link in tree.xpath("//pre//a"):
+        link.drop_tag()
+    # It drops blocks by words in the class. In Tailwind's styling rules, such as
+    # `wide:no-sidebar:w-full`, those words say nothing about the content.
+    for element in tree.xpath("//*[contains(@class, ':')]"):
+        names = [n for n in element.get("class").split() if ":" not in n]
+        element.set("class", " ".join(names))
+    text = trafilatura.extract(tree, output_format="markdown") or ""
+    # A fence counts only at the start of a line. Left in the item, it would turn
+    # the rest of the file inside out: code read as text and text as code.
+    return _FENCE_IN_ITEM_RE.sub(r"\1\n\2", text)
+
+
+def _place_streamed_blocks(tree, html: str) -> None:
+    """Do what React's inline script does in a browser.
+
+    A streamed page leaves <template id="B:3"> where a block belongs and sends
+    the block later, in <div hidden id="S:3"> at the end of the body.
+    """
+    pairs = _STREAMED_RE.findall(html)
+    if not pairs:
+        return
+    by_id = {e.get("id"): e for e in tree.iter("template", "div") if e.get("id")}
+    for place_id, block_id in pairs:
+        place, block = by_id.pop(place_id, None), by_id.pop(block_id, None)
+        if place is None or block is None or place.tag != "template":
+            continue
+        if place is block or block in place.iterancestors():
+            continue
+        block.drop_tree()
+        block.attrib.pop("hidden", None)
+        place.addprevious(block)
+        place.drop_tree()
+
+
 class URLFetcher:
     def __init__(self, max_bytes: int, timeout: int) -> None:
         self.max_bytes = max_bytes
@@ -159,7 +216,7 @@ class URLFetcher:
         except Exception as exc:
             raise FetchError(f"decode error: {exc}")
 
-        text = trafilatura.extract(html, output_format="markdown") or ""
+        text = extract_markdown(html)
 
         # Prefer the HTML <title> tag; fall back to trafilatura metadata (h1, og:title, etc.)
         m = _TITLE_RE.search(html)

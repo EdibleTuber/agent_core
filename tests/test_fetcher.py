@@ -1,7 +1,7 @@
 """Tests for URLFetcher — fetch + extract + validate."""
 import pytest
 
-from agent_core.utils.fetcher import URLFetcher, FetchResult, FetchError
+from agent_core.utils.fetcher import URLFetcher, FetchResult, FetchError, extract_markdown
 
 
 @pytest.fixture(autouse=True)
@@ -166,3 +166,82 @@ async def test_fetch_preserves_code_blocks(mock_inference_server):
     fetcher = URLFetcher(max_bytes=2_000_000, timeout=10)
     result = await fetcher.fetch(f"{mock_inference_server}/page-with-code.html")
     assert "```" in result.text
+
+
+# ---- Code samples ----
+
+_PROSE = "<p>" + "This paragraph explains the call in enough words to count as content. " * 4 + "</p>"
+_SAMPLE = "<pre><code>const libc = load();\nlibc.open();\n</code></pre>"
+_FENCED = "```\nconst libc = load();\nlibc.open();\n```"
+
+
+def _page(body: str, end: str = "") -> str:
+    return f"<html><body><article><h1>Title</h1>{_PROSE}{body}{_PROSE}</article>{end}</body></html>"
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(_SAMPLE, id="plain"),
+    pytest.param(f'<figure class="highlight">{_SAMPLE}</figure>', id="in a figure"),
+    pytest.param(
+        '<div class="highlight"><pre><span></span><code>'
+        '<a id="l1" name="l1" href="#l1"></a>const libc = load();\n'
+        '<a id="l2" name="l2" href="#l2"></a>libc.open();\n</code></pre></div>',
+        id="a link on every line",
+    ),
+    pytest.param(f'<div class="box wide:no-sidebar:w-full">{_SAMPLE}</div>', id="styling rule in the class"),
+])
+def test_code_samples_are_kept(body):
+    assert _FENCED in extract_markdown(_page(body))
+
+
+def test_a_sample_in_a_list_starts_on_its_own_line():
+    text = extract_markdown(_page(f"<ol><li><p>Clean up the data:</p>{_SAMPLE}</li><li>Then restart it.</li></ol>"))
+    assert f"1. Clean up the data:\n{_FENCED}\n" in text
+
+
+def test_a_streamed_sample_lands_where_the_browser_would_put_it():
+    html = _page(
+        '<div><template id="B:1"></template></div><p>After the sample comes this closing remark.</p>',
+        f'<div hidden id="S:1">{_SAMPLE}</div><script>$RC("B:1","S:1")</script>',
+    )
+    text = extract_markdown(html)
+    assert text.index("explains the call") < text.index(_FENCED) < text.index("closing remark")
+
+
+@pytest.mark.parametrize("ids", [("B:9", "S:1"), ("B:1", "S:9"), ("S:1", "S:1"), ("B:1", "B:1")])
+def test_a_streamed_pair_that_does_not_fit_changes_nothing(ids):
+    html = _page('<template id="B:1"></template>', f'<div hidden id="S:1">{_SAMPLE}</div>')
+    script = f'<script>$RC("{ids[0]}","{ids[1]}")</script>'
+    assert extract_markdown(html.replace("</body>", script + "</body>")) == extract_markdown(html)
+
+
+def test_a_repeated_streamed_pair_is_placed_once():
+    call = '$RC("B:1","S:1");'
+    html = _page('<template id="B:1"></template>', f'<div hidden id="S:1">{_SAMPLE}</div><script>{call * 2}</script>')
+    assert extract_markdown(html).count(_FENCED) == 1
+
+
+def test_a_streamed_block_is_not_moved_into_itself():
+    html = _page("", '<div hidden id="S:1"><template id="B:1"></template>x</div><script>$RC("B:1","S:1")</script>')
+    assert "explains the call" in extract_markdown(html)
+
+
+def test_images_and_sidebars_are_still_left_out():
+    text = extract_markdown(_page(
+        "<figure><img src='x.png'><p>A photo caption, long enough to pass for a paragraph of the text.</p></figure>"
+        '<div class="sidebar wide:w-full">Subscribe to our newsletter</div>'
+    ))
+    assert "photo caption" not in text
+    assert "Subscribe" not in text
+
+
+@pytest.mark.parametrize("html", ["", "   ", "<html></html>"])
+def test_a_page_without_content_gives_empty_text(html):
+    assert extract_markdown(html) == ""
+
+
+@pytest.mark.asyncio
+async def test_fetch_uses_the_extraction_that_keeps_samples(mock_inference_server, monkeypatch):
+    monkeypatch.setattr("agent_core.utils.fetcher.extract_markdown", lambda html: html.upper())
+    result = await URLFetcher(max_bytes=2_000_000, timeout=10).fetch(f"{mock_inference_server}/page.html")
+    assert "EXTRACT ME" in result.text
