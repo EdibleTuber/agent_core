@@ -14,7 +14,11 @@ from agent_core.tools._shell_helpers import (
 
 class Cat(Tool):
     name = "cat"
-    description = "Read the full contents of a vault file. For files larger than 32 KB the output is truncated; use head/tail/read_lines to slice."
+    description = (
+        "Read the full contents of a vault file, each line as `number: text`. The number "
+        "is not part of the file. For files larger than 32 KB the output is truncated; "
+        "use read_lines for the rest."
+    )
     parameters = {
         "type": "object",
         "properties": {
@@ -46,10 +50,16 @@ class Cat(Tool):
         if not resolved.is_file():
             return f"Not a file: {path}"
         try:
-            content = resolved.read_text(errors="replace")
+            with resolved.open("r", errors="replace") as f:
+                out = [_numbered(n, line) for n, line in enumerate(f, start=1)]
         except OSError as exc:
             return f"Error reading {path}: {exc}"
-        return cap_output(content)
+        return cap_output("\n".join(out))
+
+
+def _numbered(lineno: int, line: str) -> str:
+    """A line with its number in the file, so the reader can cite it."""
+    return f"{lineno}: {line.rstrip()}"
 
 
 def _read_safe(args, vault_path):
@@ -73,7 +83,7 @@ def _read_safe(args, vault_path):
 
 class Head(Tool):
     name = "head"
-    description = "Read the first N lines of a vault file (default 20)."
+    description = "Read the first N lines of a vault file (default 20), numbered like cat."
     parameters = {
         "type": "object",
         "properties": {
@@ -91,16 +101,16 @@ class Head(Tool):
         n = max(1, int(args.get("lines", 20)))
         out = []
         with resolved.open("r", errors="replace") as f:
-            for i, line in enumerate(f):
-                if i >= n:
+            for lineno, line in enumerate(f, start=1):
+                if lineno > n:
                     break
-                out.append(line.rstrip("\n"))
+                out.append(_numbered(lineno, line))
         return cap_output("\n".join(out))
 
 
 class Tail(Tool):
     name = "tail"
-    description = "Read the last N lines of a vault file (default 20)."
+    description = "Read the last N lines of a vault file (default 20), numbered like cat."
     parameters = {
         "type": "object",
         "properties": {
@@ -118,8 +128,8 @@ class Tail(Tool):
             return err
         n = max(1, int(args.get("lines", 20)))
         with resolved.open("r", errors="replace") as f:
-            tail = deque(f, maxlen=n)
-        return cap_output("\n".join(line.rstrip("\n") for line in tail))
+            tail = deque(enumerate(f, start=1), maxlen=n)
+        return cap_output("\n".join(_numbered(lineno, line) for lineno, line in tail))
 
 
 class Ls(Tool):
@@ -357,7 +367,7 @@ class ReadLines(Tool):
                     continue
                 if lineno > end:
                     break
-                out.append(f"{lineno}: {line.rstrip()}")
+                out.append(_numbered(lineno, line))
         if not out:
             return f"No lines in range {start}..{end}."
         return cap_output("\n".join(out))

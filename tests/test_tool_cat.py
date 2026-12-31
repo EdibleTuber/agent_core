@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.tools._shell import Cat
+from agent_core.tools._shell import Cat, Head, ReadLines, Tail
 
 
 @dataclass
@@ -26,10 +26,19 @@ def _ctx(agent):
 
 
 async def test_cat_returns_file_contents(tmp_path):
-    (tmp_path / "x.md").write_text("hello world")
+    (tmp_path / "x.md").write_text("hello world\n\nbye\n")
     agent = _Agent(tmp_path)
     result = await Cat().run({"path": "x.md"}, _ctx(agent))
-    assert result == "hello world"
+    assert result.splitlines() == ["1: hello world", "2: ", "3: bye"]
+
+
+async def test_reading_tools_agree_on_the_line_numbers(tmp_path):
+    (tmp_path / "x.md").write_text("".join(f"text {i}\n" for i in range(30)))
+    ctx = _ctx(_Agent(tmp_path))
+    whole = (await Cat().run({"path": "x.md"}, ctx)).splitlines()
+    assert (await Head().run({"path": "x.md", "lines": 4}, ctx)).splitlines() == whole[:4]
+    assert (await Tail().run({"path": "x.md", "lines": 4}, ctx)).splitlines() == whole[-4:]
+    assert (await ReadLines().run({"path": "x.md", "start": 9, "end": 12}, ctx)).splitlines() == whole[8:12]
 
 
 async def test_cat_rejects_path_escape(tmp_path):

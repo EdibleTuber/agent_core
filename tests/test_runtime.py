@@ -216,11 +216,12 @@ def test_attach_registries_fails_when_required_attr_missing():
 
 
 def test_attach_registries_includes_builtins():
-    """A minimal agent gets all 12 builtin tools and 12 builtin commands via
+    """A minimal agent gets every builtin tool and command via
     _attach_registries."""
     from unittest.mock import MagicMock
 
     from agent_core.runtime import _attach_registries
+    from agent_core.tools.builtin import BUILTIN_TOOLS
 
     class _Empty(Agent):
         name = "empty"
@@ -234,7 +235,7 @@ def test_attach_registries_includes_builtins():
     _attach_registries(a)
 
     tool_names = a.tool_executor.names()
-    assert len(tool_names) == 12
+    assert len(tool_names) == len(BUILTIN_TOOLS)
     assert "cat" in tool_names
     assert "fetch_url" in tool_names
 

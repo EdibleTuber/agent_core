@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `lookup_name` finds every place an exact name appears in the vault, grouped into changed, documented, used and mentioned. `outline` lists a file's headings with their lines. Both need an inference server with the lookup and outline endpoints; with an older one they return an error that says so. An agent that does not want them can list them in `disabled_builtins`.
+
+### Changed
+- `cat`, `head` and `tail` number their lines the way `read_lines` does, so a model can cite what it read.
+
+### Fixed
+- Fetched pages keep their code samples. They were dropped without a trace when a site puts them in a `<figure>` (Jekyll), gives every line a link (MkDocs), streams them in at the end of the page (React), or has a word like `sidebar` in a Tailwind class. A sample inside a list item now starts on its own line. Pages saved earlier have to be fetched again.
+
 ## [1.15.1] - 2026-12-30
 
 ### Fixed
