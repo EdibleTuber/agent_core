@@ -1,4 +1,5 @@
 """Tests for URLFetcher — fetch + extract + validate."""
+import httpx
 import pytest
 
 from agent_core.utils.fetcher import URLFetcher, FetchResult, FetchError, extract_markdown
@@ -146,7 +147,7 @@ async def test_fetch_respects_max_bytes_during_download(mock_inference_server):
 
 @pytest.mark.asyncio
 async def test_fetch_rejects_redirects(mock_inference_server):
-    """Redirects must be rejected (SSRF protection)."""
+    """A redirect to another site must be rejected (SSRF protection)."""
     fetcher = URLFetcher(max_bytes=2_000_000, timeout=10)
     with pytest.raises(FetchError, match="redirect"):
         await fetcher.fetch(f"{mock_inference_server}/redirect")
@@ -245,3 +246,111 @@ async def test_fetch_uses_the_extraction_that_keeps_samples(mock_inference_serve
     monkeypatch.setattr("agent_core.utils.fetcher.extract_markdown", lambda html: html.upper())
     result = await URLFetcher(max_bytes=2_000_000, timeout=10).fetch(f"{mock_inference_server}/page.html")
     assert "EXTRACT ME" in result.text
+
+
+# ---- Redirects ----
+
+
+@pytest.fixture
+def site(monkeypatch):
+    """Fake web: address -> where it redirects to, or None for a page.
+    Returns that dict, and the addresses asked, in order."""
+    web, asked = {}, []
+
+    def handle(request):
+        asked.append(str(request.url))
+        to = web[str(request.url)]
+        if to is None:
+            return httpx.Response(200, html=_page("<p>Found it.</p>"))
+        return httpx.Response(web.get("status", 302), headers={"location": to})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(handle), **kw))
+    # No DNS in tests: every name is a public address, except one.
+    monkeypatch.setattr(
+        "agent_core.utils.fetcher._socket.getaddrinfo",
+        lambda host, *a: [(2, 1, 6, "", ("10.0.0.5" if host == "www.inside.example" else "93.184.216.34", 0))])
+    return web, asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start, to, end", [
+    ("https://a.example/docs", "/docs/", "https://a.example/docs/"),
+    ("https://a.example/docs", "https://a.example/docs/", "https://a.example/docs/"),
+    ("http://a.example/docs", "https://a.example/docs", "https://a.example/docs"),
+    ("https://a.example/docs", "https://www.a.example/docs", "https://www.a.example/docs"),
+    ("https://www.a.example/docs", "https://a.example/docs", "https://a.example/docs"),
+    ("https://www.a.example/", "https://a.example/", "https://a.example/"),
+])
+async def test_a_redirect_within_the_site_is_followed(site, start, to, end):
+    web, asked = site
+    web.update({start: to, end: None})
+    result = await URLFetcher(max_bytes=2_000_000, timeout=10).fetch(start)
+    assert "Found it." in result.text
+    assert result.url == start
+    assert asked == [start, end]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to, why", [
+    ("https://b.example/docs/", "another site"),
+    ("//b.example/docs/", "another site"),
+    ("https://docs.a.example/", "another site"),
+    ("https://a.example.b.example/docs/", "another site"),
+    ("https://a.example@b.example/docs/", "another site"),
+    ("https://a.example\\@b.example/docs/", "another site"),
+    ("https://127.0.0.1/docs/", "another site"),
+    ("file:///etc/passwd", "another site"),
+    ("http://a.example/docs/", "less secure"),
+    ("https://a.example:8443/docs/", "another port"),
+    ("/", "home page"),
+    ("/login?next=/docs", "sign-in page"),
+    ("/users/sign_in/", "sign-in page"),
+    ("/wp-login.php", "sign-in page"),
+    ("", "in a row"),
+])
+async def test_other_redirects_are_refused_without_asking(site, to, why):
+    web, asked = site
+    web["https://a.example/docs"] = to
+    with pytest.raises(FetchError, match=f"redirect not followed.*{why}"):
+        await URLFetcher(max_bytes=2_000_000, timeout=10).fetch("https://a.example/docs")
+    assert set(asked) == {"https://a.example/docs"}
+    assert len(asked) <= 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_every_kind_of_redirect_is_followed(site, status):
+    web, _ = site
+    web.update({"status": status, "https://a.example/docs": "/docs/", "https://a.example/docs/": None})
+    result = await URLFetcher(max_bytes=2_000_000, timeout=10).fetch("https://a.example/docs")
+    assert "Found it." in result.text
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_redirect_is_an_error(site):
+    web, asked = site
+    web["https://a.example/docs"] = "https://a.example:bad/docs/"
+    with pytest.raises(httpx.RemoteProtocolError):
+        await URLFetcher(max_bytes=2_000_000, timeout=10).fetch("https://a.example/docs")
+    assert asked == ["https://a.example/docs"]
+
+
+@pytest.mark.asyncio
+async def test_the_address_after_a_redirect_is_checked_too(site):
+    web, asked = site
+    web["https://inside.example/docs"] = "https://www.inside.example/docs"
+    with pytest.raises(FetchError, match="private address"):
+        await URLFetcher(max_bytes=2_000_000, timeout=10).fetch("https://inside.example/docs")
+    assert asked == ["https://inside.example/docs"]
+
+
+@pytest.mark.asyncio
+async def test_every_redirect_is_checked_not_only_the_first(site):
+    web, asked = site
+    web.update({"https://a.example/docs": "/docs/", "https://a.example/docs/": "https://b.example/"})
+    with pytest.raises(FetchError, match="another site"):
+        await URLFetcher(max_bytes=2_000_000, timeout=10).fetch("https://a.example/docs")
+    assert asked == ["https://a.example/docs", "https://a.example/docs/"]

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.17.0] - 2026-12-31
+
+### Changed
+- `URLFetcher` follows a redirect within the same site: to the address with a final `/`, from `http` to `https`, or to or from `www.`. Every address is checked for private networks before it is asked. Redirects to another site, to another port, from `https` to `http`, or from a page to the home page or a sign-in page still raise `FetchError`.
+
+### Added
+- `URLFetcher.open(url)` gives a subclass the response with the same redirect and address rules, for content that `fetch` does not read.
+
 ## [1.16.0] - 2026-12-31
 
 ### Added
