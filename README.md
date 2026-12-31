@@ -1,34 +1,36 @@
 # agent_core
 
 Shared library for the agent ecosystem. Provides the daemon runtime, socket
-protocol, inference client, retrieval, wisdom, learning, channels, scratchpad,
-fetcher/chunker/converter, CLI REPL, an opt-in Discord gateway adapter, and an
+protocol, inference client, retrieval, web search, wisdom, learning, channels,
+token-budgeted context compaction, a capture store for large tool results,
+scratchpad, fetcher/chunker/converter, CLI REPL, an opt-in Discord gateway adapter, and an
 **MCP worker layer** with risk-gated tool dispatch + audit. Agents subclass
 `Agent`, implement a few handlers, and get the rest for free.
 
 ## Status
 
-Extracted from PAL and in active use. Current line: **v1.6.0** (per-tool risk
-tiers advertised over the MCP wire). Two consumers: **PAL** (knowledge agent) and
+Extracted from PAL and in active use. Releases are git tags; what each one
+changed is in [`CHANGELOG.md`](CHANGELOG.md). Two consumers: **PAL** (knowledge agent) and
 **PARE** (RE-lab agent). Original design:
 `docs/superpowers/specs/2026-04-25-agent-core-extraction-design.md` in the PAL repo.
 
 ## Architecture
 
 An agent is a thin subclass of `Agent`. `run_daemon` wires the framework managers
-onto it, builds the tool/command registries, binds a Unix socket, and dispatches
-each incoming message to the agent's handlers. The handlers `yield` messages; the
+onto it, builds the tool/command registries, binds a Unix socket, awaits the agent's
+`astartup()` (where workers are loaded), and then dispatches each incoming message to the agent's handlers. The handlers `yield` messages; the
 daemon encodes and streams them back to the client.
 
 ```mermaid
 flowchart TB
     subgraph boot["startup — run_daemon(agent)"]
-        CFG["load config"] --> MGRS["attach managers:<br/>inference · retrieval · conversation<br/>profile · wisdom · learning · channels"]
+        CFG["load config"] --> MGRS["attach managers:<br/>inference · retrieval · websearch · fetcher<br/>profile · wisdom · learning · channels"]
         MGRS --> SU["agent.setup()"]
         SU --> AR["_attach_registries:<br/>ToolExecutor + CommandRegistry<br/>(cls.tools + register_tools())"]
         AR --> SOCK["bind unix socket"]
+        SOCK --> AST["agent.astartup()<br/>(load workers)"]
     end
-    SOCK --> CONN["per connection: read NDJSON messages"]
+    AST --> CONN["per connection: read NDJSON messages"]
     CONN --> DISP{"message type?"}
     DISP -->|"ChatMessage"| HC["agent.handle_chat"]
     DISP -->|"CommandMessage"| HCMD["agent.handle_command"]
@@ -71,7 +73,8 @@ Every worker tool call flows through `RiskAwareToolPool`. It resolves an effecti
 risk tier — the **max** of the worker's `risk_default` floor, the per-tool tier
 advertised over the wire, and any operator pin in `workers.yaml` — gates
 high/critical calls on operator approval (delivered over the connection via
-`ctx.emit`), and audits every dispatch to a JSONL log.
+`ctx.emit`), and audits every dispatch to a JSONL log. A critical call also needs a
+typed justification; approving one without it counts as a denial.
 
 ```mermaid
 flowchart TD
@@ -89,11 +92,14 @@ flowchart TD
 
 ## Installation
 
-Private repo, install via git:
+Install from git, pinned to a
+[release tag](https://github.com/EdibleTuber/agent_core/tags):
 
 ```bash
-pip install "agent_core @ git+https://github.com/EdibleTuber/agent_core.git@v0.1.1"
+pip install "agent_core @ git+https://github.com/EdibleTuber/agent_core.git@<tag>"
 ```
+
+The Discord adapter needs the `discord` extra: `agent_core[discord] @ git+…`.
 
 For development against a local checkout:
 
@@ -122,8 +128,11 @@ Overrides:
 - `system_prompt(self, ctx) -> str` — **required** (also `NotImplementedError` in the base).
 - `handle_command(self, msg, ctx)` — implement if you accept `/commands` (also a stub).
 - `setup(self)` — optional; construct domain resources (framework managers are already populated).
-- `register_tools(self)` — optional; return tool classes to expose MCP workers. Prefer
-  `WorkerManager` from `astartup()`; `discover_and_register` is deprecated.
+- `register_tools(self)` — optional; return tool classes built at runtime. It runs before
+  `astartup()`, so it is not the place for MCP workers.
+- `astartup(self)` / `ashutdown(self)` — optional async hooks around serving. Load MCP
+  workers from `astartup()` with `WorkerManager.load_autoload()`, and close them in
+  `ashutdown()`. If `astartup()` raises, the daemon logs it and serves without them.
 
 The terminal REPL (`agent_core.adapters.cli.run_repl`) is a **library, not an entry point**.
 Each agent ships its own launcher that calls `run_repl(config.socket_path, renderer)` with a
