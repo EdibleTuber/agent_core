@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.16.0] - 2026-12-31
 
 ### Added
 - `lookup_name` finds every place an exact name appears in the vault, grouped into changed, documented, used and mentioned. `outline` lists a file's headings with their lines. Both need an inference server with the lookup and outline endpoints; with an older one they return an error that says so. An agent that does not want them can list them in `disabled_builtins`.
