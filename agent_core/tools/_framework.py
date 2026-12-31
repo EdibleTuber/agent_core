@@ -24,6 +24,9 @@ from agent_core.scratchpad import Scratchpad, ScratchpadTooLarge
 from agent_core.tools.base import Tool
 
 
+_MAX_SECTIONS = 200
+
+
 def _truncate(s: str | None, n: int) -> str:
     """Normalize and truncate a string to n chars, with '…' suffix when cut.
 
@@ -180,6 +183,105 @@ class SearchVault(Tool):
             "count": len(structured),
             "results": structured,
         })
+
+
+
+class LookupName(Tool):
+    """Every place an exact name appears in the vault, sorted by what it says."""
+
+    name = "lookup_name"
+    description = (
+        "Find an exact name in the vault: an API call, class, command, file name or "
+        "version, e.g. `Module.findExportByName` or `17.0.0`. Unlike search_vault it "
+        "finds every place, in four groups: `changed` (says it was removed, replaced, "
+        "deprecated or introduced), `documented` (a reference entry), `used` (in "
+        "code) and `mentioned`. Check `changed` before you recommend a call or "
+        "command: an older page may still use one that is gone. Open a place with "
+        "its `path` and `line`."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "The exact name, not a question."},
+            "max_results": {
+                "type": "integer",
+                "description": "Cap on places in each group (default 5, max 20).",
+            },
+        },
+        "required": ["name"],
+    }
+    requires = ("retrieval",)
+
+    async def run(self, args, ctx):
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return json.dumps({"status": "error", "reason": "'name' is required."})
+        try:
+            limit = max(1, min(int(args.get("max_results") or 5), 20))
+            found = await ctx.agent.retrieval.lookup(name, limit=limit)
+        except Exception as exc:
+            return json.dumps({
+                "status": "error",
+                "name": name,
+                "reason": f"Lookup error: {type(exc).__name__}: {exc}",
+            })
+        result = {"status": "ok", "name": found.get("name", name), "counts": found.get("counts", {})}
+        for group in ("changed", "documented", "used", "mentioned"):
+            places = []
+            for place in found.get(group) or []:
+                entry = {
+                    "path": f"{place['id']}.md", "line": place["line"],
+                    "heading": place.get("heading", ""), "text": place["text"],
+                }
+                if place.get("more_lines"):
+                    entry["more_lines"] = place["more_lines"][:20]
+                places.append(entry)
+            if places:
+                result[group] = places
+        return json.dumps(result)
+
+
+class Outline(Tool):
+    """The headings of a vault file with the lines of each section."""
+
+    name = "outline"
+    description = (
+        "List the headings of a vault file with the lines each section covers. Use it "
+        "on a long file, then read only the section you need instead of the whole file."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "The `path` from a search_vault or lookup_name result.",
+            },
+        },
+        "required": ["path"],
+    }
+    requires = ("retrieval",)
+
+    async def run(self, args, ctx):
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return json.dumps({"status": "error", "reason": "'path' is required."})
+        try:
+            found = await ctx.agent.retrieval.get_outline(path.removesuffix(".md"))
+        except Exception as exc:
+            return json.dumps({
+                "status": "error",
+                "path": path,
+                "reason": f"Outline error: {type(exc).__name__}: {exc}",
+            })
+        sections = [
+            f"{s['lines'][0]}-{s['lines'][1]} {'#' * s['level']} {s['heading']}"
+            for s in found.get("sections", [])
+        ]
+        result = {"status": "ok", "path": path, "total_lines": found.get("total_lines")}
+        if len(sections) > _MAX_SECTIONS:
+            result["not_shown"] = len(sections) - _MAX_SECTIONS
+        result["sections"] = sections[:_MAX_SECTIONS]
+        return json.dumps(result)
 
 
 class SearchWeb(Tool):

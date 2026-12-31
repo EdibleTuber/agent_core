@@ -2,15 +2,11 @@
 from agent_core.tools.builtin import BUILTIN_TOOLS
 
 
-def test_builtin_tools_count():
-    assert len(BUILTIN_TOOLS) == 12
-
-
 def test_builtin_tools_names():
     names = {t.name for t in BUILTIN_TOOLS}
     expected = {
         "cat", "head", "tail", "ls", "grep", "find", "read_lines",  # shell
-        "fetch_url", "search_vault", "search_web", "update_scratch", "add_learning",  # framework-backed
+        "fetch_url", "search_vault", "lookup_name", "outline", "search_web", "update_scratch", "add_learning",  # framework-backed
     }
     assert names == expected
 

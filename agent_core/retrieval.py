@@ -3,16 +3,34 @@
 Thin wrapper over:
   POST /collections/{collection_id}/search
   GET  /collections/{collection_id}/docs/{doc_id}
+  POST /collections/{collection_id}/lookup
+  GET  /collections/{collection_id}/outline/{doc_id}
 
 The inference server handles embedding generation and vector search.
 PAL's retrieval layer is used when the wiki outgrows index-file navigation
 or for fuzzy/semantic queries.
 """
 import logging
+from urllib.parse import quote
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+def _check_supported(resp: httpx.Response) -> None:
+    """Tell a server without this endpoint from a missing document.
+
+    The server's own 404s carry an `error`; a route it does not have does not.
+    """
+    if resp.status_code != 404:
+        return
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or "error" not in body:
+        raise RuntimeError("the inference server is too old for this; use search_vault")
 
 
 class RetrievalClient:
@@ -66,6 +84,38 @@ class RetrievalClient:
         resp = await self._client.get(
             f"{self.base_url}/collections/{self.collection_id}/docs/{doc_id}"
         )
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Document not found: {doc_id}")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def lookup(self, name: str, limit: int = 5) -> dict:
+        """Find an exact name, such as an API call, in the collection.
+
+        Returns `counts` and the places in each group: `changed`, `documented`,
+        `used` and `mentioned`. A place has id, heading, line, text, more_lines.
+        """
+        resp = await self._client.post(
+            f"{self.base_url}/collections/{self.collection_id}/lookup",
+            json={"name": name, "limit": limit},
+        )
+        _check_supported(resp)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_outline(self, doc_id: str) -> dict:
+        """A document's headings: total_lines, and sections with level, heading
+        and lines [first, last].
+
+        Raises FileNotFoundError if the document doesn't exist.
+        Raises ValueError if doc_id contains path traversal sequences.
+        """
+        if ".." in doc_id.split("/") or doc_id.startswith("/"):
+            raise ValueError(f"Invalid doc_id: {doc_id}")
+        resp = await self._client.get(
+            f"{self.base_url}/collections/{self.collection_id}/outline/{quote(doc_id)}"
+        )
+        _check_supported(resp)
         if resp.status_code == 404:
             raise FileNotFoundError(f"Document not found: {doc_id}")
         resp.raise_for_status()
