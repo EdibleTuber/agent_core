@@ -7,7 +7,10 @@ Performs:
   4. trafilatura extraction (strips nav/footer/ads, keeps article body and code samples)
   5. SHA-256 hashing for provenance
   6. Private IP / reserved address blocklist (SSRF defense-in-depth)
+  7. Redirects within the same site only, with every address checked
 """
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import ipaddress
@@ -158,58 +161,98 @@ def _place_streamed_blocks(tree, html: str) -> None:
         place.drop_tree()
 
 
+_REDIRECTS = (301, 302, 303, 307, 308)
+_MAX_REDIRECTS = 5
+_SIGN_IN_RE = re.compile(r"/(?:wp-)?(?:log[-_]?in|sign[-_]?in|sso)(?:\.\w+)?(?:/|$)", re.IGNORECASE)
+
+
+def _redirect_target(url: httpx.URL, location: str) -> httpx.URL:
+    """Where a redirect leads. Raises FetchError if that is another site, or
+    not the page that was asked for."""
+    # httpx parses both sides here and also connects, so the host compared is
+    # the host asked. It has already refused a malformed location.
+    target = url.join(location)
+
+    def refuse(why: str) -> FetchError:
+        return FetchError(f"redirect not followed ({why}: {target})")
+
+    if target.host.removeprefix("www.") != url.host.removeprefix("www."):
+        raise refuse("to another site")
+    if target.scheme not in (url.scheme, "https"):
+        raise refuse("to a less secure address")
+    # httpx gives None for the scheme's own port.
+    if target.port != url.port:
+        raise refuse("to another port")
+    # Sites send visitors here instead of a page that is gone or private.
+    if target.path == "/" and url.path != "/":
+        raise refuse("to the home page")
+    if _SIGN_IN_RE.search(target.path) and not _SIGN_IN_RE.search(url.path):
+        raise refuse("to a sign-in page")
+    return target
+
+
 class URLFetcher:
     def __init__(self, max_bytes: int, timeout: int) -> None:
         self.max_bytes = max_bytes
         self.timeout = timeout
         self.headers = {"User-Agent": "PAL/1.0 (+personal knowledge base)"}
 
-    async def fetch(self, url: str) -> FetchResult:
-        """Fetch a URL and return extracted main content.
+    @asynccontextmanager
+    async def open(self, url: str) -> AsyncIterator[httpx.Response]:
+        """GET a URL and yield the response, its body not read yet.
 
-        Redirects are NOT followed — the caller has already validated the
-        specific URL against the allowlist, and a redirect could land on a
-        different host (SSRF risk). If the server returns a redirect, fetch
-        fails and the caller can explicitly fetch the redirect target.
+        Redirects are followed within the same site, such as from /docs to
+        /docs/, http to https, or to or from www. Every address is checked
+        first. A redirect anywhere else raises FetchError: the caller, and any
+        allowlist, approved this site only.
         """
-        check_url_safety(url)
         async with httpx.AsyncClient(
             timeout=self.timeout,
             follow_redirects=False,
             headers=self.headers,
         ) as client:
-            async with client.stream("GET", url) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location", "")
-                    raise FetchError(
-                        f"redirect not followed (HTTP {resp.status_code} to {location})"
-                    )
-                if resp.status_code >= 400:
-                    raise FetchError(f"HTTP {resp.status_code} for {url}")
+            try:
+                target = httpx.URL(url)
+            except httpx.InvalidURL as exc:
+                raise FetchError(f"bad address: {exc}") from exc
+            for _ in range(_MAX_REDIRECTS + 1):
+                check_url_safety(str(target))
+                async with client.stream("GET", target) as resp:
+                    if resp.status_code not in _REDIRECTS:
+                        yield resp
+                        return
+                    target = _redirect_target(target, resp.headers.get("location", ""))
+            raise FetchError(f"redirect not followed (more than {_MAX_REDIRECTS} in a row)")
 
-                ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-                if not ct:
-                    raise FetchError("missing Content-Type header")
-                if not any(ct.startswith(t) for t in ALLOWED_CONTENT_TYPES):
-                    raise FetchError(f"rejected content type: {ct}")
+    async def fetch(self, url: str) -> FetchResult:
+        """Fetch a URL and return extracted main content."""
+        async with self.open(url) as resp:
+            if resp.status_code >= 400:
+                raise FetchError(f"HTTP {resp.status_code} for {url}")
 
-                cl = resp.headers.get("content-length")
-                if cl:
-                    try:
-                        cl_int = int(cl)
-                    except ValueError:
-                        raise FetchError(f"invalid Content-Length header: {cl}")
-                    if cl_int > self.max_bytes:
-                        raise FetchError(f"response too large (Content-Length: {cl})")
+            ct = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            if not ct:
+                raise FetchError("missing Content-Type header")
+            if not any(ct.startswith(t) for t in ALLOWED_CONTENT_TYPES):
+                raise FetchError(f"rejected content type: {ct}")
 
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if total > self.max_bytes:
-                        raise FetchError(f"response too large (exceeded {self.max_bytes} bytes)")
-                    chunks.append(chunk)
-                raw = b"".join(chunks)
+            cl = resp.headers.get("content-length")
+            if cl:
+                try:
+                    cl_int = int(cl)
+                except ValueError:
+                    raise FetchError(f"invalid Content-Length header: {cl}")
+                if cl_int > self.max_bytes:
+                    raise FetchError(f"response too large (Content-Length: {cl})")
+
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > self.max_bytes:
+                    raise FetchError(f"response too large (exceeded {self.max_bytes} bytes)")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
 
         try:
             html = raw.decode("utf-8", errors="replace")
