@@ -51,14 +51,14 @@ def test_streamed_then_divergent_response_is_not_suppressed():
     tp = _tp()
     tp.emit(StreamChunkMessage(token="partial"))
     r = tp.emit(ResponseMessage(text="completely different final"))
-    assert r == ("completely different final", "\n")
+    assert r == ("\ncompletely different final", "\n")   # on its own line
 
 
 def test_error_after_streaming_is_printed():
     tp = _tp()
     tp.emit(StreamChunkMessage(token="working..."))
     r = tp.emit(ErrorMessage(error="boom"))
-    assert r[0] == _default_format(ErrorMessage(error="boom"))
+    assert r[0] == "\n" + _default_format(ErrorMessage(error="boom"))
     assert r[1] == "\n"
 
 

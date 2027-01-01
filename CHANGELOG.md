@@ -11,7 +11,7 @@
 - `/think show` and `/think hide` are stored for the channel. An agent reads the setting with `agent_core.reasoning.show_reasoning`. `/think` also reports it.
 
 ### Fixed
-- The REPL starts a tool line on its own line when text was streamed before it.
+- The REPL starts a tool line, an error or a differing answer on its own line when text was streamed before it.
 
 ## [1.17.0] - 2026-12-31
 

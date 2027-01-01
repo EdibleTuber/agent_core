@@ -165,9 +165,7 @@ class _TurnPrinter:
         if isinstance(msg, ResponseMessage) and self._streamed:
             if rendered == "".join(self._streamed):
                 return (lead, "\n")   # duplicate of the stream: just close the line
-        if isinstance(msg, ToolProgressMessage) and was_open == "text":
-            lead = "\n"
-        return (lead + rendered, "\n")
+        return ("\n" + rendered if was_open else rendered, "\n")
 
 
 async def run_repl(
