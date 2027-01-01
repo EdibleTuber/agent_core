@@ -82,6 +82,11 @@ class StreamEnd:
     usage: Usage | None = None
 
 
+class ReplyInterruptedError(RuntimeError):
+    """The server reported an error mid-reply, or its stream ended before the
+    reply was finished. Nothing in such a reply can be relied on."""
+
+
 @dataclass
 class TextDelta:
     """A piece of answer text, as it arrives."""
@@ -458,7 +463,8 @@ class InferenceClient:
         Yields TextDelta and ReasoningDelta items as they arrive, then always
         one ModelReply, including for tool calls and for a reply cut off at
         max_tokens. Raises json.JSONDecodeError when a reply that was not cut
-        off has malformed tool arguments.
+        off has malformed tool arguments, and ReplyInterruptedError when the
+        server reports an error or the stream ends before the reply does.
         """
         resolved_model, payload = self._stream_payload(
             messages, tools, model, reasoning, max_tokens)
@@ -466,6 +472,7 @@ class InferenceClient:
         thoughts: list[str] = []
         calls: dict[int, dict] = {}
         finish_reason = "unknown"
+        finished = False
         usage: Usage | None = None
 
         async with self._stream_with_retry(
@@ -476,13 +483,20 @@ class InferenceClient:
                     continue
                 data = line[6:]
                 if data == "[DONE]":
+                    finished = True
                     break
                 chunk = json.loads(data)
+                if error := chunk.get("error"):
+                    detail = error.get("message") if isinstance(error, dict) else None
+                    raise ReplyInterruptedError(
+                        f"the model server reported an error: {detail or error}")
                 if not chunk.get("choices"):
                     usage = _parse_usage(chunk, resolved_model) or usage
                     continue
                 choice = chunk["choices"][0]
-                finish_reason = choice.get("finish_reason") or finish_reason
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                    finished = True
                 delta = choice.get("delta") or {}
                 if thought := delta.get("reasoning_content"):
                     thoughts.append(thought)
@@ -491,6 +505,9 @@ class InferenceClient:
                     text.append(content)
                     yield TextDelta(content)
                 _add_tool_call_deltas(calls, delta.get("tool_calls") or [])
+
+        if not finished:
+            raise ReplyInterruptedError("the model server ended the reply early")
 
         reply = ModelReply(
             text="".join(text), reasoning="".join(thoughts), tool_calls=[],

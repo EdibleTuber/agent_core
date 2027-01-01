@@ -6,7 +6,8 @@ import httpx
 import pytest
 
 from agent_core.inference import (
-    InferenceClient, ModelReply, ReasoningDelta, TextDelta, ToolCall,
+    InferenceClient, ModelReply, ReasoningDelta, ReplyInterruptedError, TextDelta,
+    ToolCall,
 )
 
 MSGS = [{"role": "user", "content": "hi"}]
@@ -99,3 +100,39 @@ async def test_request_body_matches_stream():
     assert bodies[1]["max_tokens"] == 7
     assert bodies[1]["stream_options"] == {"include_usage": True}
     assert bodies[1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+# --- replies that never finish ---------------------------------------------
+
+def _raw_client(*chunks):
+    """A server whose body ends after `chunks`, without [DONE]."""
+    body = "\n".join(f"data: {json.dumps(c)}" for c in chunks).encode()
+    client = InferenceClient(base_url="http://test", model="Qwen3.6-35B")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=body)))
+    return client
+
+
+@pytest.mark.parametrize("chunks", [
+    [_delta(content="The key is stored in")],
+    [_call("", id="c1", function={"name": "publish"})],
+    [_call('{"q": "x', id="c1", function={"name": "publish"})],
+    []], ids=["text", "tool name only", "partial arguments", "nothing"])
+async def test_a_stream_that_ends_early_raises(chunks):
+    items = []
+    with pytest.raises(ReplyInterruptedError, match="ended the reply early"):
+        async for item in _raw_client(*chunks).reply_stream(MSGS):
+            items.append(item)
+    assert not any(isinstance(i, ModelReply) for i in items)
+
+
+@pytest.mark.parametrize("error", [{"message": "slot crashed"}, "slot crashed"])
+async def test_a_server_error_event_raises_with_its_message(error):
+    with pytest.raises(ReplyInterruptedError, match="slot crashed"):
+        await collect([_delta(content="The key"), {"error": error}])
+
+
+async def test_a_finish_reason_or_done_is_enough():
+    finished = [i async for i in _raw_client(_delta(content="x"), _delta("stop")).reply_stream(MSGS)]
+    assert finished[-1].text == "x"
+    assert (await collect([_delta(content="x")]))[-1].text == "x"   # [DONE] only

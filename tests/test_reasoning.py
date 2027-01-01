@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from agent_core.reasoning import shape_request, extract_reasoning, decide_mode, show_reasoning, _identify_family
+from agent_core.reasoning import shape_request, extract_reasoning, can_turn_thinking_off, decide_mode, show_reasoning, _identify_family
 
 
 @dataclass
@@ -180,3 +180,13 @@ def test_show_reasoning(overrides, shown):
 
 def test_show_reasoning_without_overrides():
     assert show_reasoning(object()) is True
+
+
+@pytest.mark.parametrize("model, mode, expected", [
+    ("Qwen3.6-35B-A3B", "auto", True), ("Qwen3.6-35B-A3B", "on", True),
+    ("Qwen3.6-35B-A3B", "off", False),
+    ("gemma-4-26b", "auto", False), ("gemma-4-26b", "on", True),
+    ("Devstral-small", "auto", False), ("Devstral-small", "on", False)])
+def test_can_turn_thinking_off(model, mode, expected):
+    """True only when "off" would send a different request."""
+    assert can_turn_thinking_off(model, mode) is expected

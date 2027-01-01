@@ -3,8 +3,9 @@
 ## [1.18.0] - 2027-01-01
 
 ### Added
-- `InferenceClient.reply_stream()` yields text and reasoning as they arrive, then one `ModelReply` with the text, reasoning, tool calls, finish reason and usage. A reply cut off at `max_tokens` is marked `cut_off`, and unfinished tool arguments are not parsed. `stream()` and `complete()` are unchanged.
+- `InferenceClient.reply_stream()` yields text and reasoning as they arrive, then one `ModelReply` with the text, reasoning, tool calls, finish reason and usage. A reply cut off at `max_tokens` is marked `cut_off`, and unfinished tool arguments are not parsed. A server error or a stream that ends early raises `ReplyInterruptedError`. `stream()` and `complete()` are unchanged.
 - `ThinkingChunkMessage` carries the model's reasoning to clients. The REPL prints it dimmed after a `[thinking]` label. Restart the daemon and its clients together: older clients reject the new message type.
+- `agent_core.reasoning.can_turn_thinking_off(model, mode)` says whether `"off"` would change the request for a model.
 - `Conversation.add_assistant_tool_calls` takes the text sent with the calls. Without it the saved record is the same as before.
 
 ### Changed
