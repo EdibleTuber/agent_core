@@ -1,4 +1,5 @@
 """Tests for conversation history management."""
+import json
 from agent_core.conversation import Conversation
 
 
@@ -264,3 +265,34 @@ def test_compactor_delegation_and_clear_symmetry(tmp_path):
     conv.clear()
     assert conv.history_path.read_text(encoding="utf-8") == ""
     assert fc.cleared == 1  # spec §7: markers truncate alongside history
+
+
+# ---------------------------------------------------------------------------
+# Text sent together with tool calls
+# ---------------------------------------------------------------------------
+
+_CALLS = [{"id": "c1", "type": "function",
+           "function": {"name": "grep", "arguments": "{}"}}]
+
+
+def test_tool_calls_record_without_text_is_unchanged(tmp_path):
+    """Compaction matches messages by a hash of the whole record."""
+    path = tmp_path / "h" / "history.jsonl"
+    conv = Conversation(history_depth=50, history_path=path)
+    conv.add_assistant_tool_calls(_CALLS)
+    expected = {"role": "assistant", "content": None, "tool_calls": _CALLS}
+    assert conv.messages == [expected]
+    assert path.read_text() == json.dumps(expected, ensure_ascii=False) + "\n"
+
+
+def test_tool_calls_record_keeps_text():
+    conv = Conversation(history_depth=50)
+    conv.add_assistant_tool_calls(_CALLS, text="I'll look.")
+    assert conv.messages[0]["content"] == "I'll look."
+    assert conv.messages[0]["tool_calls"] == _CALLS
+
+
+def test_blank_text_is_saved_as_none():
+    conv = Conversation(history_depth=50)
+    conv.add_assistant_tool_calls(_CALLS, text=" \n")
+    assert conv.messages[0]["content"] is None
