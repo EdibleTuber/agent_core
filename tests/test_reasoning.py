@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from agent_core.reasoning import shape_request, extract_reasoning, decide_mode, _identify_family
+from agent_core.reasoning import shape_request, extract_reasoning, decide_mode, show_reasoning, _identify_family
 
 
 @dataclass
@@ -169,3 +169,14 @@ def test_decide_mode_works_with_objects_without_overrides():
     class _NoOverrides:
         pass
     assert decide_mode(_NoOverrides()) == "auto"
+
+
+@pytest.mark.parametrize("overrides, shown", [
+    ({}, True), ({"reasoning_display": "show"}, True),
+    ({"reasoning_display": "hide"}, False), (None, True)])
+def test_show_reasoning(overrides, shown):
+    assert show_reasoning(_StubConversation(overrides=overrides)) is shown
+
+
+def test_show_reasoning_without_overrides():
+    assert show_reasoning(object()) is True

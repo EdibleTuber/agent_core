@@ -8,6 +8,7 @@ for messages the renderer doesn't claim.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -22,6 +23,7 @@ from agent_core.protocol import (
     LearningCandidateProposalMessage,
     ResponseMessage,
     StreamChunkMessage,
+    ThinkingChunkMessage,
     ToolApprovalRequestMessage,
     ToolApprovalResponseMessage,
     ToolProgressMessage,
@@ -101,9 +103,11 @@ class Renderer(Protocol):
 
 
 def _default_format(msg: object) -> str:
-    """Default rendering for the seven generic message types."""
+    """Default rendering for the generic message types."""
     if isinstance(msg, StreamChunkMessage):
         return msg.token  # printed without newline; concatenated by caller
+    if isinstance(msg, ThinkingChunkMessage):
+        return msg.token  # labelled and dimmed by _TurnPrinter
     if isinstance(msg, ResponseMessage):
         return msg.text
     if isinstance(msg, ErrorMessage):
@@ -119,30 +123,51 @@ class _TurnPrinter:
     """Decides what to print for each message in a single turn, so a streamed
     turn's text is not rendered twice.
 
-    A reasoning=off turn streams StreamChunkMessage tokens (printed live, no
+    A streamed turn sends StreamChunkMessage tokens (printed live, no
     newline) and then emits a ResponseMessage carrying the same joined text. We
     print the streamed tokens, then when the closing ResponseMessage merely
     repeats them we emit only the newline that terminates the streamed line.
-    A ResponseMessage that was NOT preceded by streaming (reasoning=on), or one
+    A ResponseMessage that was NOT preceded by streaming, or one
     whose text diverges from the stream, is printed in full — so no output is
-    ever lost. Construct a fresh instance per turn."""
+    ever lost. Construct a fresh instance per turn.
 
-    def __init__(self, renderer: "Renderer") -> None:
+    Thinking is labelled once per block and ends its line before anything else
+    prints. With `dim`, each piece carries its own dim start and reset, so an
+    interrupted turn does not leave the terminal dimmed. The label and the
+    codes are added after the renderer has run, since a renderer may strip
+    escapes."""
+
+    def __init__(self, renderer: "Renderer", dim: bool = False) -> None:
         self._renderer = renderer
+        self._dim = dim
         self._streamed: list[str] = []
+        self._open: str | None = None   # "text" or "thinking": an unfinished line
 
     def emit(self, msg: object) -> tuple[str, str]:
         """Return (text, end) for a single print() call."""
         rendered = self._renderer.format_message(msg)
         if rendered is None:
             rendered = _default_format(msg)
+        was_open = self._open
+        if isinstance(msg, ThinkingChunkMessage):
+            self._open = "thinking"
+            if was_open != "thinking":
+                rendered = "[thinking] " + rendered
+            if self._dim and rendered:
+                rendered = f"\x1b[2m{rendered}\x1b[0m"
+            return ("\n" + rendered if was_open == "text" else rendered, "")
+        lead = "\n" if was_open == "thinking" else ""
         if isinstance(msg, StreamChunkMessage):
+            self._open = "text"
             self._streamed.append(rendered)
-            return (rendered, "")
+            return (lead + rendered, "")
+        self._open = None
         if isinstance(msg, ResponseMessage) and self._streamed:
             if rendered == "".join(self._streamed):
-                return ("", "\n")   # duplicate of the stream: just close the line
-        return (rendered, "\n")
+                return (lead, "\n")   # duplicate of the stream: just close the line
+        if isinstance(msg, ToolProgressMessage) and was_open == "text":
+            lead = "\n"
+        return (lead + rendered, "\n")
 
 
 async def run_repl(
@@ -186,7 +211,7 @@ async def run_repl(
             # _TurnPrinter per turn suppresses a final ResponseMessage that just
             # repeats streamed chunks (avoids double-rendering the answer).
             should_exit = False
-            printer = _TurnPrinter(renderer)
+            printer = _TurnPrinter(renderer, dim=sys.stdout.isatty())
             async for msg in conn.receive():
                 if isinstance(msg, ToolApprovalRequestMessage):
                     await handle_approval_request(

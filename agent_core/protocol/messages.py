@@ -33,6 +33,15 @@ class StreamChunkMessage:
 
 @register_message
 @dataclass
+class ThinkingChunkMessage:
+    """A piece of the model's reasoning. An empty token means the model is
+    thinking and the channel has its text hidden (/think hide)."""
+    token: str = ""
+    type: str = "thinking_chunk"
+
+
+@register_message
+@dataclass
 class ResponseMessage:
     text: str
     command: str = ""

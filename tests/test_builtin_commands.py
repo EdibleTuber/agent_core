@@ -461,29 +461,21 @@ async def test_think_auto_clears_override():
     assert "auto" in body.lower()
 
 
-async def test_think_show():
-    agent = MagicMock()
-    ctx = _ctx(agent)
-    msgs = await _collect(Think().run("show", ctx))
-    body = _body(msgs)
-    assert "show" in body.lower()
-
-
-async def test_think_hide():
-    agent = MagicMock()
-    ctx = _ctx(agent)
-    msgs = await _collect(Think().run("hide", ctx))
-    body = _body(msgs)
-    assert "hide" in body.lower()
+@pytest.mark.parametrize("display", ["show", "hide"])
+async def test_think_display_is_stored_and_leaves_the_mode(display):
+    ctx = _ctx(MagicMock())
+    ctx.conversation.overrides["reasoning"] = "on"
+    msgs = await _collect(Think().run(display, ctx))
+    assert ctx.conversation.overrides == {
+        "reasoning": "on", "reasoning_display": display}
+    assert _body(msgs) == f"Reasoning display: {display}"
 
 
 async def test_think_status_no_args():
-    agent = MagicMock()
-    ctx = _ctx(agent)
-    ctx.conversation.overrides["reasoning"] = "on"
-    msgs = await _collect(Think().run("", ctx))
-    body = _body(msgs)
-    assert "on" in body.lower()
+    ctx = _ctx(MagicMock())
+    assert _body(await _collect(Think().run("", ctx))) == "Reasoning: auto, display: show"
+    ctx.conversation.overrides.update(reasoning="on", reasoning_display="hide")
+    assert _body(await _collect(Think().run("", ctx))) == "Reasoning: on, display: hide"
 
 
 async def test_think_invalid_arg():

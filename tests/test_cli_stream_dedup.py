@@ -12,6 +12,8 @@ from agent_core.protocol import (
     ErrorMessage,
     ResponseMessage,
     StreamChunkMessage,
+    ThinkingChunkMessage,
+    ToolProgressMessage,
 )
 
 
@@ -68,3 +70,52 @@ def test_new_turn_resets_stream_state():
     tp2 = _tp()                                     # next turn, fresh state
     r = tp2.emit(ResponseMessage(text="turn one"))  # same text, but not streamed now
     assert r == ("turn one", "\n")                 # printed, not suppressed
+
+
+# -- thinking ---------------------------------------------------------------
+
+_TOOL = ToolProgressMessage(tool="grep", arguments={})
+
+
+def _emit(msgs, **kw):
+    tp = _TurnPrinter(_NullRenderer(), **kw)
+    return [tp.emit(m) for m in msgs]
+
+
+def test_thinking_is_labelled_once_and_the_answer_starts_a_new_line():
+    assert _emit([ThinkingChunkMessage("a"), ThinkingChunkMessage("b"),
+                  StreamChunkMessage("x")]) == [
+        ("[thinking] a", ""), ("b", ""), ("\nx", "")]
+
+
+def test_hidden_thinking_prints_only_the_label():
+    assert _emit([ThinkingChunkMessage(), StreamChunkMessage("x")]) == [
+        ("[thinking] ", ""), ("\nx", "")]
+
+
+def test_a_tool_line_does_not_join_the_text_before_it():
+    text, end = _emit([StreamChunkMessage("hi"), _TOOL])[-1]
+    assert text.startswith("\n  [grep")
+    assert end == "\n"
+
+
+def test_thinking_is_labelled_again_after_a_tool():
+    out = _emit([ThinkingChunkMessage("a"), _TOOL, ThinkingChunkMessage("c")])
+    assert out[1][0].startswith("\n  [grep")
+    assert out[2] == ("[thinking] c", "")
+
+
+def test_thinking_after_text_starts_a_new_line():
+    assert _emit([StreamChunkMessage("hi"), ThinkingChunkMessage("a")])[-1] == (
+        "\n[thinking] a", "")
+
+
+def test_thinking_is_not_part_of_the_duplicate_check():
+    assert _emit([ThinkingChunkMessage("a"), StreamChunkMessage("hi"),
+                  ResponseMessage(text="hi")])[-1] == ("", "\n")
+
+
+def test_each_dim_chunk_resets_the_terminal():
+    assert _emit([ThinkingChunkMessage("a"), ThinkingChunkMessage("b"),
+                  StreamChunkMessage("x")], dim=True) == [
+        ("\x1b[2m[thinking] a\x1b[0m", ""), ("\x1b[2mb\x1b[0m", ""), ("\nx", "")]

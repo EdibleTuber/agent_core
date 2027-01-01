@@ -480,7 +480,8 @@ class Think(Command):
     name = "think"
     args = "[on | off | auto | show | hide]"
     description = "Control reasoning mode for this channel"
-    # Reads/writes ctx.conversation.overrides["reasoning"]; no extra requires.
+    # Reads/writes ctx.conversation.overrides["reasoning"] and
+    # ["reasoning_display"]; no extra requires.
     requires = ()
 
     async def run(self, raw_args: str, ctx) -> AsyncIterator:
@@ -500,19 +501,14 @@ class Think(Command):
             yield ResponseMessage(text="Reasoning: auto (Qwen3 thinks, Gemma does not)", command="think")
 
         elif mode in ("show", "hide"):
-            # show/hide is CLI display preference only; Discord rendering not yet supported
-            yield ResponseMessage(
-                text=(
-                    f"Reasoning display: {mode} "
-                    "(CLI only -- Discord reasoning display is not yet available)"
-                ),
-                command="think",
-            )
+            conv.overrides["reasoning_display"] = mode
+            yield ResponseMessage(text=f"Reasoning display: {mode}", command="think")
 
         elif mode == "":
             current = conv.overrides.get("reasoning") or "auto"
+            display = conv.overrides.get("reasoning_display") or "show"
             yield ResponseMessage(
-                text=f"Reasoning: {current}",
+                text=f"Reasoning: {current}, display: {display}",
                 command="think",
             )
 

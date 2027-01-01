@@ -10,6 +10,7 @@ from agent_core.protocol import (
     LearningCandidateProposalMessage,
     ResponseMessage,
     StreamChunkMessage,
+    ThinkingChunkMessage,
     ToolProgressMessage,
     decode_message,
     encode_message,
@@ -122,3 +123,9 @@ def test_response_end_session_round_trip_preserves_flag():
     parsed = decode_message(encode_message(msg)[:-1])
     assert isinstance(parsed, ResponseMessage)
     assert parsed.end_session is True
+
+
+def test_thinking_chunk_round_trip():
+    assert decode_message(encode_message(ThinkingChunkMessage(token="x"))[:-1]) == (
+        ThinkingChunkMessage(token="x"))
+    assert ThinkingChunkMessage().token == ""

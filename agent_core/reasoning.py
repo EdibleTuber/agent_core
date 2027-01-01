@@ -67,3 +67,10 @@ def decide_mode(conversation: _ConversationLike) -> Mode:
         if override in ("on", "off"):
             return override
     return "auto"
+
+
+def show_reasoning(conversation: _ConversationLike) -> bool:
+    """False only when the channel has /think hide set."""
+    overrides = getattr(conversation, "overrides", None)
+    return not (isinstance(overrides, dict)
+                and overrides.get("reasoning_display") == "hide")
