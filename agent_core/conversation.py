@@ -61,11 +61,14 @@ class Conversation:
         self._append_to_history_file(message)
         self._truncate()
 
-    def add_assistant_tool_calls(self, tool_calls: list[dict]) -> None:
-        """Record an assistant message that contains tool calls (no text content)."""
+    def add_assistant_tool_calls(
+        self, tool_calls: list[dict], text: str | None = None,
+    ) -> None:
+        """Record an assistant message that contains tool calls, with the text
+        the model sent alongside them, if any. Blank text is saved as None."""
         message = {
             "role": "assistant",
-            "content": None,
+            "content": text if text and text.strip() else None,
             "tool_calls": tool_calls,
         }
         self._messages.append(message)

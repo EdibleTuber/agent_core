@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.18.0] - 2027-01-01
+
+### Added
+- `InferenceClient.reply_stream()` yields text and reasoning as they arrive, then one `ModelReply` with the text, reasoning, tool calls, finish reason and usage. A reply cut off at `max_tokens` is marked `cut_off`, and unfinished tool arguments are not parsed. A server error or a stream that ends early raises `ReplyInterruptedError`. `stream()` and `complete()` are unchanged.
+- `ThinkingChunkMessage` carries the model's reasoning to clients. The REPL prints it dimmed after a `[thinking]` label. Restart the daemon and its clients together: older clients reject the new message type.
+- `agent_core.reasoning.can_turn_thinking_off(model, mode)` says whether `"off"` would change the request for a model.
+- `Conversation.add_assistant_tool_calls` takes the text sent with the calls. Without it the saved record is the same as before.
+
+### Changed
+- `/think show` and `/think hide` are stored for the channel. An agent reads the setting with `agent_core.reasoning.show_reasoning`. `/think` also reports it.
+
+### Fixed
+- The REPL starts a tool line, an error or a differing answer on its own line when text was streamed before it.
+
 ## [1.17.0] - 2026-12-31
 
 ### Changed

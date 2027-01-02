@@ -67,3 +67,15 @@ def decide_mode(conversation: _ConversationLike) -> Mode:
         if override in ("on", "off"):
             return override
     return "auto"
+
+
+def show_reasoning(conversation: _ConversationLike) -> bool:
+    """False only when the channel has /think hide set."""
+    overrides = getattr(conversation, "overrides", None)
+    return not (isinstance(overrides, dict)
+                and overrides.get("reasoning_display") == "hide")
+
+
+def can_turn_thinking_off(model: str, mode: Mode) -> bool:
+    """Whether mode "off" would send `model` a different request than `mode`."""
+    return shape_request({}, model, mode) != shape_request({}, model, "off")

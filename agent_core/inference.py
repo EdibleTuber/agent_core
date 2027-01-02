@@ -82,6 +82,68 @@ class StreamEnd:
     usage: Usage | None = None
 
 
+class ReplyInterruptedError(RuntimeError):
+    """The server reported an error mid-reply, or its stream ended before the
+    reply was finished. Nothing in such a reply can be relied on."""
+
+
+@dataclass
+class TextDelta:
+    """A piece of answer text, as it arrives."""
+    text: str
+
+
+@dataclass
+class ReasoningDelta:
+    """A piece of the model's reasoning, as it arrives."""
+    text: str
+
+
+@dataclass
+class ModelReply:
+    """One whole reply. Always the last item of `InferenceClient.reply_stream()`.
+
+    A reply can hold text, reasoning and tool calls together. When it was cut
+    off at max_tokens, `tool_calls` is empty and `partial_tool_call` says
+    whether the model had started one.
+    """
+    text: str
+    reasoning: str
+    tool_calls: list[ToolCall]
+    finish_reason: str   # same values as StreamEnd.finish_reason
+    partial_tool_call: bool = False
+    usage: Usage | None = None
+
+    @property
+    def cut_off(self) -> bool:
+        return self.finish_reason == "length"
+
+
+def _add_tool_call_deltas(acc: dict[int, dict], deltas: list[dict]) -> None:
+    """Merge streamed tool-call pieces into `acc`: index -> {id, name, arguments_str}."""
+    for tcd in deltas:
+        call = acc.setdefault(tcd.get("index", 0),
+                              {"id": tcd.get("id", ""), "name": "", "arguments_str": ""})
+        if tcd.get("id"):
+            call["id"] = tcd["id"]
+        func = tcd.get("function", {})
+        if func.get("name"):
+            call["name"] = func["name"]
+        if func.get("arguments"):
+            call["arguments_str"] += func["arguments"]
+
+
+def _parse_tool_calls(acc: dict[int, dict]) -> list[ToolCall]:
+    return [
+        ToolCall(
+            id=acc[idx]["id"],
+            name=acc[idx]["name"],
+            arguments=json.loads(acc[idx]["arguments_str"]) if acc[idx]["arguments_str"] else {},
+        )
+        for idx in sorted(acc)
+    ]
+
+
 def _parse_usage(data: dict, fallback_model: str | None = None) -> Usage | None:
     """Build a Usage from an OpenAI-compatible response or final stream chunk.
 
@@ -282,6 +344,29 @@ class InferenceClient:
             usage=usage,
         )
 
+    def _stream_payload(
+        self, messages: list[dict], tools: list[dict] | None, model: str | None,
+        reasoning: Literal["on", "off", "auto"] | None, max_tokens: int | None,
+    ) -> tuple[str, dict]:
+        """The model name and JSON body of a streaming request."""
+        resolved_model = model or self.default_model
+        payload: dict = {
+            "model": resolved_model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if reasoning is not None:
+            payload = shape_request(payload, resolved_model, reasoning)
+            if reasoning == "on" and "chat_template_kwargs" not in payload:
+                logger.debug("reasoning control requested but no-op for model %s", resolved_model)
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        return resolved_model, payload
+
     async def stream(
         self,
         messages: list[dict],
@@ -301,22 +386,8 @@ class InferenceClient:
         responses do not get a trailing StreamEnd; the tool-call list itself
         signals end-of-stream.
         """
-        resolved_model = model or self.default_model
-        payload: dict = {
-            "model": resolved_model,
-            "messages": messages,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-        if reasoning is not None:
-            payload = shape_request(payload, resolved_model, reasoning)
-            if reasoning == "on" and "chat_template_kwargs" not in payload:
-                logger.debug("reasoning control requested but no-op for model %s", resolved_model)
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
+        resolved_model, payload = self._stream_payload(
+            messages, tools, model, reasoning, max_tokens)
 
         # Accumulators for tool-call deltas
         tool_call_acc: dict[int, dict] = {}  # index -> {id, name, arguments_str}
@@ -352,22 +423,7 @@ class InferenceClient:
                 tc_deltas = delta.get("tool_calls")
                 if tc_deltas is not None:
                     is_tool_response = True
-                    for tcd in tc_deltas:
-                        idx = tcd.get("index", 0)
-                        if idx not in tool_call_acc:
-                            tool_call_acc[idx] = {
-                                "id": tcd.get("id", ""),
-                                "name": "",
-                                "arguments_str": "",
-                            }
-                        acc = tool_call_acc[idx]
-                        if tcd.get("id"):
-                            acc["id"] = tcd["id"]
-                        func = tcd.get("function", {})
-                        if func.get("name"):
-                            acc["name"] = func["name"]
-                        if func.get("arguments"):
-                            acc["arguments_str"] += func["arguments"]
+                    _add_tool_call_deltas(tool_call_acc, tc_deltas)
                     continue
 
                 # Regular text content
@@ -385,16 +441,7 @@ class InferenceClient:
 
         # If we accumulated tool calls, yield them as a single list
         if is_tool_response and tool_call_acc:
-            calls = []
-            for idx in sorted(tool_call_acc):
-                acc = tool_call_acc[idx]
-                args = json.loads(acc["arguments_str"]) if acc["arguments_str"] else {}
-                calls.append(ToolCall(
-                    id=acc["id"],
-                    name=acc["name"],
-                    arguments=args,
-                ))
-            yield calls
+            yield _parse_tool_calls(tool_call_acc)
         else:
             # Text-output path: emit a sentinel describing how the stream ended.
             yield StreamEnd(
@@ -402,3 +449,79 @@ class InferenceClient:
                 chunks_yielded=chunks_yielded,
                 usage=usage,
             )
+
+    async def reply_stream(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        model: str | None = None,
+        reasoning: Literal["on", "off", "auto"] | None = None,
+        max_tokens: int | None = None,
+    ) -> AsyncGenerator[TextDelta | ReasoningDelta | ModelReply, None]:
+        """Send a streaming completion request and keep everything in the reply.
+
+        Yields TextDelta and ReasoningDelta items as they arrive, then always
+        one ModelReply, including for tool calls and for a reply cut off at
+        max_tokens. Raises json.JSONDecodeError when a reply that was not cut
+        off has malformed tool arguments, and ReplyInterruptedError when the
+        server reports an error or the stream ends before the reply does.
+        """
+        resolved_model, payload = self._stream_payload(
+            messages, tools, model, reasoning, max_tokens)
+        text: list[str] = []
+        thoughts: list[str] = []
+        calls: dict[int, dict] = {}
+        finish_reason = "unknown"
+        finished = False
+        usage: Usage | None = None
+
+        async with self._stream_with_retry(
+            f"{self.base_url}/v1/chat/completions", payload
+        ) as resp:
+            async for line in resp.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data == "[DONE]":
+                    finished = True
+                    break
+                chunk = json.loads(data)
+                if error := chunk.get("error"):
+                    detail = error.get("message") if isinstance(error, dict) else None
+                    raise ReplyInterruptedError(
+                        f"the model server reported an error: {detail or error}")
+                if not chunk.get("choices"):
+                    usage = _parse_usage(chunk, resolved_model) or usage
+                    continue
+                choice = chunk["choices"][0]
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                    finished = True
+                delta = choice.get("delta") or {}
+                if thought := delta.get("reasoning_content"):
+                    thoughts.append(thought)
+                    yield ReasoningDelta(thought)
+                if content := delta.get("content"):
+                    text.append(content)
+                    yield TextDelta(content)
+                _add_tool_call_deltas(calls, delta.get("tool_calls") or [])
+
+        if not finished:
+            raise ReplyInterruptedError("the model server ended the reply early")
+
+        reply = ModelReply(
+            text="".join(text), reasoning="".join(thoughts), tool_calls=[],
+            finish_reason=finish_reason, usage=usage)
+        if reply.cut_off:
+            reply.partial_tool_call = bool(calls)
+        else:
+            reply.tool_calls = _parse_tool_calls(calls)
+        logger.info(
+            "inference reply model=%s prompt=%s completion=%s reasoning_chars=%d "
+            "text_chars=%d tool_calls=%d finish=%s",
+            usage.model if usage else resolved_model,
+            usage.prompt_tokens if usage else "?",
+            usage.completion_tokens if usage else "?",
+            len(reply.reasoning), len(reply.text), len(calls), finish_reason,
+        )
+        yield reply
